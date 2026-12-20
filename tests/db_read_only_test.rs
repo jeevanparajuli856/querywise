@@ -146,3 +146,246 @@ async fn postgres_read_only_holds_at_policy_and_database_layer() {
 async fn mysql_read_only_holds_at_policy_and_database_layer() {
     with_table("QW_TEST_MYSQL_URL", "my", check_read_only).await;
 }
+
+// ---- SQLite: the database layer must hold without the SQL policy ----------
+//
+// These use `execute_read_only_unchecked`, which skips the SQL policy, against
+// a temp FILE database (an in-memory database has no file to leak into).
+
+mod sqlite_layer {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn tmp_path(tag: &str, ext: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "qw-layer-{tag}-{}-{nanos}.{ext}",
+            std::process::id()
+        ))
+    }
+
+    async fn file_db(tag: &str) -> (Database, PathBuf) {
+        let path = tmp_path(tag, "db");
+        let db = Database::connect(&format!("sqlite:{}?mode=rwc", path.display()))
+            .await
+            .unwrap();
+        db.execute_query("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)")
+            .await
+            .unwrap();
+        db.execute_query("INSERT INTO t (name) VALUES ('a'), ('b')")
+            .await
+            .unwrap();
+        (db, path)
+    }
+
+    async fn count(db: &Database) -> String {
+        db.execute_query("SELECT COUNT(*) FROM t")
+            .await
+            .unwrap()
+            .rows[0][0]
+            .clone()
+    }
+
+    #[tokio::test]
+    async fn vacuum_into_creates_no_file() {
+        let (db, path) = file_db("vacuum").await;
+        let out = tmp_path("vacuum-out", "db");
+        let _ = db
+            .execute_read_only_unchecked(&format!("VACUUM INTO '{}'", out.display()))
+            .await;
+        let leaked = out.exists();
+        let _ = std::fs::remove_file(&out);
+        let _ = std::fs::remove_file(&path);
+        assert!(!leaked, "VACUUM INTO wrote a file in read-only mode");
+    }
+
+    #[tokio::test]
+    async fn pragma_query_only_off_cannot_unlock_writes() {
+        let (db, path) = file_db("pragma").await;
+        let _ = db
+            .execute_read_only_unchecked("PRAGMA query_only=OFF; DELETE FROM t")
+            .await;
+        let rows = count(&db).await;
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(rows, "2", "rows were deleted in read-only mode");
+    }
+
+    #[tokio::test]
+    async fn attach_creates_no_file_or_table() {
+        let (db, path) = file_db("attach").await;
+        let other = tmp_path("attach-out", "db");
+        let _ = db
+            .execute_read_only_unchecked(&format!(
+                "ATTACH '{}' AS x; CREATE TABLE x.z(a)",
+                other.display()
+            ))
+            .await;
+        let leaked = other.exists();
+        let _ = std::fs::remove_file(&other);
+        let _ = std::fs::remove_file(&path);
+        assert!(!leaked, "ATTACH created a database file in read-only mode");
+    }
+
+    #[tokio::test]
+    async fn normal_reads_and_unsafe_writes_still_work() {
+        let (db, path) = file_db("normal").await;
+        let r = db
+            .execute_read_only_unchecked("SELECT name FROM t ORDER BY id")
+            .await;
+        assert_eq!(r.unwrap().rows.len(), 2);
+        // After a read-only run the same database accepts writes in unsafe mode.
+        db.execute_query("INSERT INTO t (name) VALUES ('c')")
+            .await
+            .unwrap();
+        assert_eq!(count(&db).await, "3");
+        // And a later read-only run still blocks them.
+        assert!(db
+            .execute_read_only_unchecked("DELETE FROM t")
+            .await
+            .is_err());
+        assert_eq!(count(&db).await, "3");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn in_memory_database_is_guarded_and_still_writable_in_unsafe_mode() {
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        db.execute_query("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)")
+            .await
+            .unwrap();
+        db.execute_query("INSERT INTO t (name) VALUES ('a'), ('b')")
+            .await
+            .unwrap();
+        let _ = db
+            .execute_read_only_unchecked("PRAGMA query_only=OFF; DELETE FROM t")
+            .await;
+        let out = tmp_path("mem-attach", "db");
+        let attach = db
+            .execute_read_only_unchecked(&format!("ATTACH '{}' AS x", out.display()))
+            .await;
+        let leaked = out.exists();
+        let _ = std::fs::remove_file(&out);
+        assert!(attach.is_err() && !leaked, "ATTACH ran in read-only mode");
+        assert_eq!(count(&db).await, "2");
+        // The authorizer must not stay on the single connection.
+        db.execute_query("PRAGMA query_only = OFF").await.unwrap();
+        db.execute_query("INSERT INTO t (name) VALUES ('c')")
+            .await
+            .unwrap();
+        assert_eq!(count(&db).await, "3");
+    }
+
+    fn file_hash(path: &std::path::Path) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        std::fs::read(path).unwrap().hash(&mut h);
+        h.finish()
+    }
+
+    /// File database in rollback-journal mode, so a `-wal` file can only
+    /// appear if something switched the journal mode.
+    async fn delete_mode_db(tag: &str) -> (Database, PathBuf) {
+        let path = tmp_path(tag, "db");
+        let db = Database::connect(&format!("sqlite:{}?mode=rwc", path.display()))
+            .await
+            .unwrap();
+        db.execute_query("PRAGMA journal_mode=DELETE")
+            .await
+            .unwrap();
+        db.execute_query("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)")
+            .await
+            .unwrap();
+        db.execute_query("INSERT INTO t (name) VALUES ('a'), ('b')")
+            .await
+            .unwrap();
+        (db, path)
+    }
+
+    fn cleanup(path: &std::path::Path) {
+        for ext in ["", "-wal", "-shm", "-journal"] {
+            let _ = std::fs::remove_file(format!("{}{ext}", path.display()));
+        }
+    }
+
+    #[tokio::test]
+    async fn pragma_journal_mode_wal_is_refused_and_writes_nothing() {
+        let (db, path) = delete_mode_db("jm").await;
+        let before = file_hash(&path);
+        let r = db
+            .execute_read_only_unchecked("PRAGMA journal_mode=WAL")
+            .await;
+        let wal = format!("{}-wal", path.display());
+        let after = file_hash(&path);
+        let wal_exists = std::path::Path::new(&wal).exists();
+        let mode = db.execute_query("PRAGMA journal_mode").await.unwrap().rows[0][0].clone();
+        cleanup(&path);
+        assert!(r.is_err(), "journal_mode=WAL ran in safe mode");
+        assert_eq!(before, after, "database file changed");
+        assert!(!wal_exists, "-wal file was created");
+        assert_eq!(mode.to_lowercase(), "delete");
+    }
+
+    #[tokio::test]
+    async fn pragma_foreign_keys_off_is_refused_and_fk_still_enforced() {
+        let (db, path) = file_db("fk").await;
+        db.execute_query("PRAGMA foreign_keys = ON").await.unwrap();
+        db.execute_query("CREATE TABLE c (id INTEGER PRIMARY KEY, t_id INTEGER REFERENCES t(id))")
+            .await
+            .unwrap();
+        let r = db
+            .execute_read_only_unchecked("PRAGMA foreign_keys = OFF")
+            .await;
+        assert!(r.is_err(), "foreign_keys=OFF ran in safe mode");
+        let bad = db.execute_query("INSERT INTO c (t_id) VALUES (999)").await;
+        cleanup(&path);
+        assert!(bad.is_err(), "FK violation was accepted after safe mode");
+    }
+
+    #[tokio::test]
+    async fn pragma_locking_mode_and_ignore_check_constraints_are_refused() {
+        let (db, path) = file_db("lock").await;
+        for sql in [
+            "PRAGMA locking_mode=EXCLUSIVE",
+            "PRAGMA ignore_check_constraints=1",
+            "PRAGMA journal_mode=OFF",
+            "PRAGMA wal_checkpoint",
+            "PRAGMA optimize",
+        ] {
+            assert!(
+                db.execute_read_only_unchecked(sql).await.is_err(),
+                "{sql} ran in safe mode"
+            );
+        }
+        let mem = Database::connect("sqlite::memory:").await.unwrap();
+        assert!(mem
+            .execute_read_only_unchecked("PRAGMA ignore_check_constraints=1")
+            .await
+            .is_err());
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn pragma_and_schema_reads_still_work_in_safe_mode() {
+        let (db, path) = file_db("reads").await;
+        for sql in [
+            "PRAGMA table_info(t)",
+            "SELECT * FROM pragma_table_info('t')",
+            "PRAGMA journal_mode",
+            "PRAGMA foreign_keys",
+            "PRAGMA index_list(t)",
+            "PRAGMA foreign_key_list(t)",
+        ] {
+            let r = db.execute_read_only_unchecked(sql).await;
+            assert!(r.is_ok(), "{sql} failed in safe mode: {:?}", r.err());
+        }
+        // Schema introspection through the app's normal path.
+        // Run a safe-mode statement first so the connection has been through it.
+        let schema = db.introspect().await.unwrap();
+        let t = schema.tables.iter().find(|t| t.name == "t").unwrap();
+        assert!(t.columns.iter().any(|c| c.name == "name"));
+        cleanup(&path);
+    }
+}
