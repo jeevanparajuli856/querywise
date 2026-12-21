@@ -111,6 +111,35 @@ async fn check_read_only(db: Database, table: String, is_postgres: bool) {
     assert!(is_policy_error(&err), "{cte}: not a policy error: {err:#}");
     assert_eq!(count(&db, &table).await, "2");
 
+    // Transaction control must not end the read-only transaction (#58).
+    // Sources are in `blocks_transaction_control` in src/policy.rs.
+    let txn: &[&str] = if is_postgres {
+        &[
+            "END",
+            "ROLLBACK",
+            "SET TRANSACTION READ WRITE",
+            "SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE",
+            "SET LOCAL transaction_read_only = off",
+            "SELECT set_config('transaction_read_only', 'off', false)",
+            "SELECT pg_catalog.set_config('transaction_read_only', 'off', false)",
+            "SAVEPOINT s",
+            "RELEASE s",
+        ]
+    } else {
+        &[
+            "START TRANSACTION READ WRITE",
+            "SET SESSION TRANSACTION READ WRITE",
+            "SET TRANSACTION READ WRITE",
+            "COMMIT",
+            "ROLLBACK",
+        ]
+    };
+    for sql in txn {
+        let err = db.execute_query(sql).await.unwrap_err();
+        assert!(is_policy_error(&err), "{sql}: not a policy error: {err:#}");
+    }
+    assert_eq!(count(&db, &table).await, "2");
+
     // Layer 2: with the policy skipped, the database itself refuses the
     // write. DDL is included on purpose: on MySQL, DDL forces an implicit
     // commit, which could end a read-only transaction before the statement runs.
@@ -145,6 +174,44 @@ async fn postgres_read_only_holds_at_policy_and_database_layer() {
 #[tokio::test]
 async fn mysql_read_only_holds_at_policy_and_database_layer() {
     with_table("QW_TEST_MYSQL_URL", "my", check_read_only).await;
+}
+
+/// Issue #58: with the policy skipped, a COMMIT or `transaction_read_only = off`
+/// must not leave the connection writable for the next run. Observed on
+/// Postgres 17 and MySQL 26.7: the next write on the same connection is
+/// still refused as read-only.
+async fn check_txn_control_layer(db: Database, table: String, is_postgres: bool) {
+    let pid = if is_postgres {
+        "SELECT pg_backend_pid()"
+    } else {
+        "SELECT CONNECTION_ID()"
+    };
+    for sql in ["COMMIT", "SET LOCAL transaction_read_only = off"] {
+        let before = db.execute_query(pid).await.unwrap().rows[0][0].clone();
+        let _ = db.execute_read_only_unchecked(sql).await;
+        // The connection went back to the pool, so the DELETE gets it.
+        let after = db.execute_query(pid).await.unwrap().rows[0][0].clone();
+        assert_eq!(before, after, "{sql} closed the connection");
+        let err = db
+            .execute_read_only_unchecked(&format!("DELETE FROM {table}"))
+            .await
+            .unwrap_err();
+        assert!(
+            is_read_only_refusal(&err),
+            "DELETE after {sql}: not refused as read-only: {err:#}"
+        );
+        assert_eq!(count(&db, &table).await, "2", "after {sql}");
+    }
+}
+
+#[tokio::test]
+async fn postgres_txn_control_does_not_unlock_the_database_layer() {
+    with_table("QW_TEST_POSTGRES_URL", "pgtx", check_txn_control_layer).await;
+}
+
+#[tokio::test]
+async fn mysql_txn_control_does_not_unlock_the_database_layer() {
+    with_table("QW_TEST_MYSQL_URL", "mytx", check_txn_control_layer).await;
 }
 
 // ---- SQLite: the database layer must hold without the SQL policy ----------
