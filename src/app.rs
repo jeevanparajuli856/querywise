@@ -9,11 +9,12 @@ use ratatui::prelude::*;
 use std::io;
 
 use crate::ai::{AiAgent, AiProvider};
+use crate::audit::AuditLog;
 use crate::config::AppConfig;
 use crate::db::bookmarks::BookmarkManager;
 use crate::db::explain::{explain_sql, parse_explain_output, validate_plan_input};
 use crate::db::{Database, HistoryEntry, QueryHistory, SchemaInfo};
-use crate::policy::{check_read_only, DbKind};
+use crate::gate::Gate;
 use crate::ui;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -32,7 +33,7 @@ pub struct ChatMessage {
 }
 
 pub struct App {
-    pub db: Database,
+    pub db: Gate,
     pub schema: SchemaInfo,
     pub ai_agent: Option<AiAgent>,
     pub active_panel: Panel,
@@ -60,7 +61,9 @@ pub struct App {
 impl App {
     pub async fn new(conn_url: String, ai_provider: String) -> Result<Self> {
         let db = Database::connect(&conn_url).await?;
-        let (config, config_warning) = AppConfig::load_with_warning();
+        let loaded = AppConfig::load_checked();
+        let (config, config_warning, refuse_queries) =
+            (loaded.config, loaded.warning, loaded.refuse_queries);
         // Limits first: the schema read runs under the same timeout as queries.
         db.set_limits(
             config.resolved_max_rows(),
@@ -70,12 +73,10 @@ impl App {
             config.resolved_max_cell_bytes(),
             config.resolved_max_result_bytes(),
         );
-        let schema = db.introspect().await?;
         let ai_agent = AiProvider::from_config(&ai_provider, &config)
             .ok()
             .map(AiAgent::new);
 
-        let table_count = schema.tables.len();
         let query_history = QueryHistory::load();
         let history_count = query_history.len();
 
@@ -89,6 +90,46 @@ impl App {
                 )),
             ),
         };
+        // Every query goes through the gate (read-only policy, then audit).
+        // Safe mode is on by default and lives on the database handle so the
+        // TUI and the `-e` path share it.
+        let audit = if config.resolved_audit() {
+            let path = config.resolved_audit_path().ok_or_else(|| {
+                anyhow::anyhow!("audit = true, but there is no data directory; set audit_log")
+            })?;
+            Some(AuditLog::new(path))
+        } else {
+            None
+        };
+        let mut db = Gate::new(db, audit);
+        if let Some(message) = refuse_queries {
+            db.lock(message);
+        }
+        // The schema read goes through the gate too (one audit record). If
+        // the gate refuses it (audit log unavailable, config locked), start
+        // with an empty schema and say why; any other failure is fatal.
+        let mut schema_error = None;
+        let schema = match db.schema().await {
+            Ok(schema) => schema,
+            Err(e)
+                if e.downcast_ref::<crate::audit::AuditError>().is_some()
+                    || db.locked_message().is_some() =>
+            {
+                schema_error = Some(format!(
+                    "Schema not loaded: {}. Queries are refused until it is fixed.",
+                    e
+                ));
+                SchemaInfo {
+                    tables: Vec::new(),
+                    db_type: db.db_type().to_string(),
+                    truncated: false,
+                    warnings: 0,
+                    first_error: None,
+                }
+            }
+            Err(e) => return Err(e),
+        };
+        let table_count = schema.tables.len();
         let mut chat_messages = vec![ChatMessage {
             role: "info".to_string(),
             content: format!(
@@ -98,16 +139,15 @@ impl App {
                 history_count,
             ),
         }];
-        for warning in [config_warning, bookmark_warning].into_iter().flatten() {
+        for warning in [config_warning, bookmark_warning, schema_error]
+            .into_iter()
+            .flatten()
+        {
             chat_messages.push(ChatMessage {
                 role: "error".to_string(),
                 content: warning,
             });
         }
-
-        // Safe mode is on by default; it lives on the database handle so the
-        // TUI and the `-e` path share it.
-        db.set_read_only(true);
 
         Ok(Self {
             db,
@@ -144,7 +184,7 @@ impl App {
     }
 
     pub async fn execute_and_print(&self, query: &str) -> Result<()> {
-        let result = self.db.execute_query(query).await?;
+        let result = self.db.query(query, "cli").await?;
         println!("{}", result.columns.join("\t"));
         for row in &result.rows {
             println!("{}", row.join("\t"));
@@ -370,6 +410,12 @@ impl App {
             content: input.clone(),
         });
 
+        // The natural-language request, when the SQL comes from the AI.
+        let request = if self.looks_like_sql(&input) {
+            None
+        } else {
+            Some(input.clone())
+        };
         let sql = if self.looks_like_sql(&input) {
             input.clone()
         } else if let Some(agent) = &mut self.ai_agent {
@@ -400,7 +446,7 @@ impl App {
         };
 
         // Safe mode enforcement: block destructive queries
-        if let Some(reason) = self.blocked_by_safe_mode(&sql) {
+        if let Some(reason) = self.blocked_by_safe_mode(&sql, request.as_deref()) {
             self.generated_sql = sql.clone();
             self.chat_messages.push(ChatMessage {
                 role: "error".to_string(),
@@ -413,7 +459,11 @@ impl App {
         self.generated_sql = sql.clone();
         self.status = "Executing...".to_string();
 
-        match self.db.execute_query(&sql).await {
+        match self
+            .db
+            .query_for_request(&sql, "tui", request.as_deref())
+            .await
+        {
             Ok(result) => {
                 let info = format!("{} in {} ms", result.rows_label(), result.execution_time_ms);
                 self.chat_messages.push(ChatMessage {
@@ -466,7 +516,9 @@ impl App {
                             self.generated_sql = fixed.clone();
 
                             // Also enforce safe mode on the fixed query
-                            if let Some(reason) = self.blocked_by_safe_mode(&fixed) {
+                            if let Some(reason) =
+                                self.blocked_by_safe_mode(&fixed, request.as_deref())
+                            {
                                 self.chat_messages.push(ChatMessage {
                                     role: "error".to_string(),
                                     content: format!(
@@ -478,7 +530,11 @@ impl App {
                                 return Ok(());
                             }
 
-                            match self.db.execute_query(&fixed).await {
+                            match self
+                                .db
+                                .query_for_request(&fixed, "tui", request.as_deref())
+                                .await
+                            {
                                 Ok(result) => {
                                     let info = format!(
                                         "{} in {} ms (auto-fixed)",
@@ -572,7 +628,7 @@ impl App {
                 return Ok(());
             }
         };
-        if let Some(reason) = self.blocked_by_safe_mode(&sql) {
+        if let Some(reason) = self.blocked_by_safe_mode(&sql, None) {
             self.error(format!(
                 "{} Safe mode is ON; toggle with Ctrl+S to allow.",
                 reason
@@ -584,11 +640,11 @@ impl App {
             content: format!(":plan {}", sql),
         });
 
-        let explain = explain_sql(&sql, &self.db.db_type, false);
-        match self.db.execute_query(&explain).await {
+        let explain = explain_sql(&sql, self.db.db_type(), false);
+        match self.db.query(&explain, "tui").await {
             Ok(result) => {
                 let plan =
-                    parse_explain_output(result.rows, result.columns, &sql, &self.db.db_type);
+                    parse_explain_output(result.rows, result.columns, &sql, self.db.db_type());
                 self.info(plan.formatted_lines().join("\n"));
                 self.status = "Plan ready".to_string();
             }
@@ -737,12 +793,15 @@ impl App {
     /// or safe mode is off). `Database::execute_query` enforces the same
     /// policy; checking here first keeps a refused query from being sent to
     /// the AI auto-fix loop as if it were a database error.
-    fn blocked_by_safe_mode(&self, sql: &str) -> Option<String> {
+    fn blocked_by_safe_mode(&self, sql: &str, request: Option<&str>) -> Option<String> {
         if !self.safe_mode() {
             return None;
         }
-        let kind = DbKind::from_db_type(&self.db.db_type)?;
-        check_read_only(sql, kind).err().map(|e| e.to_string())
+        match self.db.refusal(sql, "tui", request) {
+            Ok(reason) => reason,
+            // Still a refusal; say that the record could not be written.
+            Err(e) => Some(format!("blocked; {}.", e)),
+        }
     }
 
     fn export_csv(&mut self) -> Result<()> {
@@ -881,7 +940,7 @@ mod tests {
         app.bookmarks = BookmarkManager::in_memory();
         app.set_safe_mode(false); // the table is created with a write
         app.db
-            .execute_query("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)")
+            .query("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)", "test")
             .await
             .unwrap();
         app.set_safe_mode(true);
@@ -901,7 +960,7 @@ mod tests {
 
     async fn table_exists(app: &App) -> bool {
         app.db
-            .execute_query("SELECT name FROM sqlite_master WHERE name = 't'")
+            .query("SELECT name FROM sqlite_master WHERE name = 't'", "test")
             .await
             .unwrap()
             .row_count
@@ -966,6 +1025,110 @@ mod tests {
         assert!(err.to_string().contains("one statement"), "{}", err);
         assert!(table_exists(&app).await);
         app.execute_and_print("SELECT 1").await.unwrap();
+    }
+
+    fn temp_log(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir()
+            .join(format!("qw-app-audit-{}-{}", name, std::process::id()))
+            .join("audit.jsonl")
+    }
+
+    #[tokio::test]
+    async fn tui_queries_and_refusals_are_audited() {
+        let mut app = test_app().await;
+        let log = temp_log("tui");
+        let _ = std::fs::remove_dir_all(log.parent().unwrap());
+        app.db.set_audit(Some(AuditLog::new(log.clone())));
+        for q in ["SELECT 1", "DELETE FROM t", ":plan SELECT * FROM t"] {
+            app.query_input = q.to_string();
+            app.submit_query().await.unwrap();
+        }
+        let text = std::fs::read_to_string(&log).unwrap();
+        let recs: Vec<crate::audit::AuditRecord> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        // SELECT 1: started + ran. DELETE: one blocked line. :plan: started + ran.
+        let decisions: Vec<&str> = recs.iter().map(|r| r.decision.as_str()).collect();
+        assert_eq!(
+            decisions,
+            ["started", "ran", "blocked", "started", "ran"],
+            "{text}"
+        );
+        assert!(recs.iter().all(|r| r.who == "tui"));
+        assert_eq!(recs[0].id, recs[1].id);
+        assert_ne!(recs[1].id, recs[3].id);
+        assert_eq!(recs[2].sql, "DELETE FROM t");
+        assert!(recs[4].sql.contains("EXPLAIN"), "{}", recs[4].sql);
+        let _ = std::fs::remove_dir_all(log.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn tui_does_not_run_a_query_when_the_audit_log_is_unwritable() {
+        let mut app = test_app().await;
+        let dir = temp_log("closed").parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&dir).unwrap();
+        let blocker = dir.join("file");
+        std::fs::write(&blocker, "x").unwrap();
+        app.set_safe_mode(false);
+        app.db
+            .set_audit(Some(AuditLog::new(blocker.join("audit.jsonl"))));
+        app.query_input = "DROP TABLE t".to_string();
+        app.submit_query().await.unwrap();
+        let last = app.chat_messages.last().unwrap();
+        assert_eq!(last.role, "error");
+        assert!(last.content.contains("audit log"), "{}", last.content);
+        app.db.set_audit(None);
+        assert!(table_exists(&app).await);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn tui_says_a_refusal_could_not_be_logged() {
+        let mut app = test_app().await;
+        let dir = temp_log("refusal").parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&dir).unwrap();
+        let blocker = dir.join("file");
+        std::fs::write(&blocker, "x").unwrap();
+        let bad = blocker.join("audit.jsonl");
+        app.db.set_audit(Some(AuditLog::new(bad.clone())));
+        app.query_input = "DELETE FROM t".to_string();
+        app.submit_query().await.unwrap();
+        let last = app.chat_messages.last().unwrap();
+        assert_eq!(last.role, "error");
+        assert!(
+            last.content.contains(&format!(
+                "blocked; audit log unavailable: {}",
+                bad.display()
+            )),
+            "{}",
+            last.content
+        );
+        app.db.set_audit(None);
+        assert!(table_exists(&app).await);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn tui_blocks_queries_when_the_config_is_locked() {
+        let mut app = test_app().await;
+        app.db.lock("config.toml is broken".to_string());
+        for q in ["SELECT 1", "DELETE FROM t"] {
+            app.query_input = q.to_string();
+            app.submit_query().await.unwrap();
+            let last = app.chat_messages.last().unwrap();
+            assert_eq!(last.role, "error");
+            assert!(
+                last.content.contains("config.toml is broken"),
+                "{}",
+                last.content
+            );
+        }
+        app.set_safe_mode(false);
+        app.query_input = "DROP TABLE t".to_string();
+        app.submit_query().await.unwrap();
+        app.db.unlock();
+        assert!(table_exists(&app).await);
     }
 
     #[tokio::test]
@@ -1067,11 +1230,13 @@ mod tests {
     }
 }
 
-/// A timeout or a busy pool says nothing about the SQL being wrong, and the database may
-/// still be running the query, so asking the AI for a "fix" would only run
-/// another (possibly write) query on top of it.
+/// Whether a failed query is worth sending to the AI for a fix. Not when the
+/// failure says nothing about the SQL: a timeout or a busy pool (the database
+/// may still be running the query, so a "fix" would pile another, possibly
+/// write, query on top of it), or an audit log that cannot be written.
 fn should_auto_fix(err: &anyhow::Error) -> bool {
     err.downcast_ref::<crate::db::QueryError>().is_none()
+        && err.downcast_ref::<crate::audit::AuditError>().is_none()
 }
 
 #[cfg(test)]

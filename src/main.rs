@@ -1,5 +1,5 @@
 use anyhow::Result;
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use querywise::app::App;
 
 #[derive(Parser)]
@@ -9,6 +9,9 @@ use querywise::app::App;
     about = "AI-powered universal database TUI client"
 )]
 struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+
     /// Database connection URL (e.g., postgres://user:pass@localhost/db)
     #[arg(short, long)]
     url: Option<String>,
@@ -39,9 +42,83 @@ struct Cli {
     model: Option<String>,
 }
 
+#[derive(Subcommand)]
+enum Command {
+    /// Work with the audit log
+    Audit {
+        #[command(subcommand)]
+        action: AuditCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum AuditCommand {
+    /// Print the last entries of the audit log, one line each
+    Tail {
+        /// How many entries to show
+        #[arg(short = 'n', long, default_value_t = 20)]
+        lines: usize,
+
+        /// Keep running and print new entries as they are written
+        #[arg(long)]
+        follow: bool,
+
+        /// Audit log to read (default: audit_log from config.toml, else
+        /// <data dir>/querywise/audit.jsonl)
+        #[arg(long)]
+        path: Option<std::path::PathBuf>,
+    },
+}
+
+fn audit_tail(lines: usize, follow: bool, path: Option<std::path::PathBuf>) -> Result<()> {
+    use querywise::audit;
+    let path = match path {
+        Some(p) => p,
+        None => {
+            let (config, warning) = querywise::config::AppConfig::load_with_warning();
+            if let Some(warning) = warning {
+                eprintln!("warning: {}", warning);
+            }
+            config
+                .resolved_audit_path()
+                .ok_or_else(|| anyhow::anyhow!("no data directory; pass --path"))?
+        }
+    };
+    let (entries, offset) = audit::tail(&path, lines)
+        .map_err(|e| anyhow::anyhow!("cannot read audit log {}: {}", path.display(), e))?;
+    for line in entries {
+        println!("{}", audit::format_line(&line));
+    }
+    if follow {
+        let mut follower = audit::Follower::new(&path, offset);
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            for line in follower
+                .poll()
+                .map_err(|e| anyhow::anyhow!("cannot read audit log: {}", e))?
+            {
+                println!("{}", audit::format_line(&line));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+
+    if let Some(Command::Audit {
+        action:
+            AuditCommand::Tail {
+                lines,
+                follow,
+                path,
+            },
+    }) = cli.command
+    {
+        return audit_tail(lines, follow, path);
+    }
 
     let conn_url = if let Some(file) = &cli.file {
         format!("sqlite:{}", file)
@@ -62,10 +139,16 @@ async fn main() -> Result<()> {
         std::env::set_var("OLLAMA_MODEL", model);
     }
 
-    let (config, config_warning) = querywise::config::AppConfig::load_with_warning();
-    if let Some(warning) = config_warning {
+    let loaded = querywise::config::AppConfig::load_checked();
+    if let Some(warning) = loaded.warning {
         eprintln!("warning: {}", warning);
     }
+    // `-e` has no screen to show a locked gate on: stop with an error. The
+    // TUI starts with the gate locked and says why (see App::new).
+    if let (Some(message), Some(_)) = (&loaded.refuse_queries, &cli.execute) {
+        return Err(anyhow::anyhow!("{}", message));
+    }
+    let config = loaded.config;
     let ai_provider = config.resolve_provider(cli.ai_provider);
     let mut app = App::new(conn_url, ai_provider).await?;
 

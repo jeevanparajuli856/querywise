@@ -22,6 +22,24 @@ pub struct AppConfig {
     /// markers. Missing or 0 means the default (16 MiB). There is no upper
     /// bound: a very large value turns the cap off.
     pub max_result_bytes: Option<usize>,
+    /// Write an audit log of every query and refusal. Missing means false in
+    /// the TUI and `-e`.
+    pub audit: Option<bool>,
+    /// Where the audit log goes. Missing or empty means
+    /// `<data dir>/querywise/audit.jsonl`.
+    pub audit_log: Option<String>,
+}
+
+/// What `AppConfig::load_checked` found.
+pub struct LoadedConfig {
+    pub config: AppConfig,
+    /// Set when the config directory could not be found at all (no file can
+    /// exist then, so defaults apply).
+    pub warning: Option<String>,
+    /// Set when a config file exists but cannot be read or parsed: run no
+    /// queries, and show this message. There is no guessing at what the file
+    /// meant; any file we cannot read might have turned auditing on.
+    pub refuse_queries: Option<String>,
 }
 
 /// Longest statement timeout: 24 days, which stays below Postgres's
@@ -29,47 +47,78 @@ pub struct AppConfig {
 pub const MAX_STATEMENT_TIMEOUT_SECS: u64 = 2_073_600;
 
 impl AppConfig {
+    /// Load config.toml, or an error for any file that `load_checked` would
+    /// refuse queries for. Never falls back to defaults for a file that
+    /// exists but cannot be read.
     pub fn load() -> Result<Self> {
-        let path = Self::config_path()?;
-        if path.exists() {
-            let content = std::fs::read_to_string(&path)?;
-            Ok(toml::from_str(&content)?)
-        } else {
-            Ok(Self::default())
+        let loaded = Self::load_checked();
+        match loaded.refuse_queries {
+            Some(message) => Err(anyhow::anyhow!(message)),
+            None => Ok(loaded.config),
         }
     }
 
-    /// Load config.toml, falling back to defaults. If the file exists but
-    /// cannot be read or parsed, the second value says so, so the caller can
-    /// tell the user instead of silently ignoring their settings.
+    /// Load config.toml for callers that only want to warn (`audit tail`).
+    /// A broken file gives defaults and the refusal text as the warning.
     pub fn load_with_warning() -> (Self, Option<String>) {
-        let path = match Self::config_path() {
-            Ok(path) => path,
-            Err(e) => {
-                return (
-                    Self::default(),
-                    Some(format!("Could not find config.toml: {}", e)),
-                )
+        let loaded = Self::load_checked();
+        (loaded.config, loaded.warning.or(loaded.refuse_queries))
+    }
+
+    /// Load config.toml. A file that does not exist means defaults. A file
+    /// that exists but cannot be read (permission, invalid UTF-8, any I/O
+    /// error) or parsed means queries must be refused: `refuse_queries` holds
+    /// the message, with the path and the reason (never the file's text).
+    pub fn load_checked() -> LoadedConfig {
+        // Only "this system has no config directory at all" means defaults:
+        // no file can exist then. The directory is not created here, so a
+        // config behind a directory we cannot search reaches `load_file` and
+        // its permission error refuses queries instead of being skipped.
+        let path = match dirs::config_dir() {
+            Some(dir) => dir.join("querywise").join("config.toml"),
+            None => {
+                return LoadedConfig {
+                    config: Self::default(),
+                    warning: Some(
+                        "Could not find this system's config directory; using defaults".to_string(),
+                    ),
+                    refuse_queries: None,
+                }
             }
         };
-        if !path.exists() {
-            return (Self::default(), None);
+        match Self::load_file(&path) {
+            Ok(config) => LoadedConfig {
+                config,
+                warning: None,
+                refuse_queries: None,
+            },
+            Err(message) => LoadedConfig {
+                config: Self::default(),
+                warning: None,
+                refuse_queries: Some(message),
+            },
         }
-        let outcome = match std::fs::read_to_string(&path) {
-            Ok(content) => Self::parse_for_warning(&content),
-            Err(e) => Err(format!("read error: {}", e.kind())),
+    }
+
+    /// Reads and parses one config file. `Ok(default)` only if the file does
+    /// not exist; every other failure is an `Err` with a message naming the
+    /// path and the reason.
+    pub fn load_file(path: &std::path::Path) -> Result<Self, String> {
+        let fail = |why: String| {
+            format!(
+                "Cannot use {}: {}. QueryWise runs no queries while its config cannot be read, because it might turn auditing on. Fix the file or move it away, then start again.",
+                path.display(),
+                why
+            )
         };
-        match outcome {
-            Ok(config) => (config, None),
-            Err(why) => (
-                Self::default(),
-                Some(format!(
-                    "Could not load {}, using defaults ({}).",
-                    path.display(),
-                    why
-                )),
-            ),
-        }
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(fail(format!("read error: {}", e))),
+        };
+        let content = String::from_utf8(bytes)
+            .map_err(|_| fail("read error: the file is not valid UTF-8".to_string()))?;
+        Self::parse_for_warning(&content).map_err(fail)
     }
 
     /// Parse config text. The error only says where and what kind of failure
@@ -115,6 +164,19 @@ impl AppConfig {
         }
     }
 
+    pub fn resolved_audit(&self) -> bool {
+        self.audit.unwrap_or(false)
+    }
+
+    /// The audit log path: `audit_log` if set and not blank, else the default.
+    /// None only when the platform has no data directory.
+    pub fn resolved_audit_path(&self) -> Option<PathBuf> {
+        match self.audit_log.as_deref().map(str::trim) {
+            Some(p) if !p.is_empty() => Some(PathBuf::from(p)),
+            _ => crate::audit::default_path(),
+        }
+    }
+
     pub fn resolved_statement_timeout(&self) -> std::time::Duration {
         match self.statement_timeout_secs {
             Some(n) if n > 0 => std::time::Duration::from_secs(n.min(MAX_STATEMENT_TIMEOUT_SECS)),
@@ -141,6 +203,38 @@ mod tests {
         let err = AppConfig::parse_for_warning(text).unwrap_err();
         assert!(err.contains("line 2"), "{}", err);
         assert!(!err.contains("SECRET"), "{}", err);
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("qw-cfg-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d.join("config.toml")
+    }
+
+    #[test]
+    fn load_file_treats_only_a_missing_file_as_defaults() {
+        let p = scratch("missing");
+        assert_eq!(AppConfig::load_file(&p).unwrap().max_rows, None);
+        std::fs::write(&p, "max_rows = 7\n").unwrap();
+        assert_eq!(AppConfig::load_file(&p).unwrap().max_rows, Some(7));
+        for bad in [
+            &b"audit = \"true\"\n"[..],
+            b"\"audit\" = true\nx = [",
+            b"\xff\xfe",
+        ] {
+            std::fs::write(&p, bad).unwrap();
+            let e = AppConfig::load_file(&p).unwrap_err();
+            assert!(
+                e.contains(p.to_str().unwrap()) && e.contains("move it away"),
+                "{e}"
+            );
+        }
+        // A directory where the file should be is an I/O error, not defaults.
+        let d = scratch("isdir");
+        std::fs::remove_dir_all(&d).ok();
+        std::fs::create_dir_all(&d).unwrap();
+        assert!(AppConfig::load_file(&d).is_err());
     }
 
     #[test]
@@ -171,6 +265,20 @@ mod tests {
         // Negative values do not parse into an unsigned key.
         assert!(toml::from_str::<AppConfig>("max_cell_bytes = -1").is_err());
         assert!(toml::from_str::<AppConfig>("max_result_bytes = -1").is_err());
+    }
+
+    #[test]
+    fn audit_keys_default_off_and_validate_types() {
+        let c = AppConfig::default();
+        assert!(!c.resolved_audit());
+        assert_eq!(c.resolved_audit_path(), crate::audit::default_path());
+        let c: AppConfig = toml::from_str("audit = true\naudit_log = \"/x/a.jsonl\"").unwrap();
+        assert!(c.resolved_audit());
+        assert_eq!(c.resolved_audit_path(), Some(PathBuf::from("/x/a.jsonl")));
+        let c: AppConfig = toml::from_str("audit_log = \"  \"").unwrap();
+        assert_eq!(c.resolved_audit_path(), crate::audit::default_path());
+        assert!(toml::from_str::<AppConfig>("audit = \"yes\"").is_err());
+        assert!(toml::from_str::<AppConfig>("audit_log = 5").is_err());
     }
 
     #[test]
