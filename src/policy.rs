@@ -14,7 +14,7 @@ use sqlparser::ast::{
     Visit, Visitor,
 };
 use sqlparser::dialect::{MySqlDialect, PostgreSqlDialect, SQLiteDialect};
-use sqlparser::parser::Parser;
+use sqlparser::parser::{Parser, ParserError};
 use std::ops::ControlFlow;
 use thiserror::Error;
 
@@ -214,6 +214,15 @@ const ALLOWED_TABLE_FUNCTIONS: &[&str] = &[
     "pragma_compile_options",
 ];
 
+/// Parses `sql` with the `sqlparser` dialect for `kind`.
+pub fn parse(sql: &str, kind: DbKind) -> Result<Vec<Statement>, ParserError> {
+    match kind {
+        DbKind::Postgres => Parser::parse_sql(&PostgreSqlDialect {}, sql),
+        DbKind::MySql => Parser::parse_sql(&MySqlDialect {}, sql),
+        DbKind::Sqlite => Parser::parse_sql(&SQLiteDialect {}, sql),
+    }
+}
+
 /// Checks that `sql` is a single read-only statement.
 pub fn check_read_only(sql: &str, dialect: DbKind) -> Result<(), PolicyError> {
     // sqlparser drops comments, so MySQL's `/*! ... */` (which the server
@@ -223,12 +232,7 @@ pub fn check_read_only(sql: &str, dialect: DbKind) -> Result<(), PolicyError> {
         return Err(PolicyError::ExecutableComment);
     }
 
-    let statements = match dialect {
-        DbKind::Postgres => Parser::parse_sql(&PostgreSqlDialect {}, sql),
-        DbKind::MySql => Parser::parse_sql(&MySqlDialect {}, sql),
-        DbKind::Sqlite => Parser::parse_sql(&SQLiteDialect {}, sql),
-    }
-    .map_err(|e| PolicyError::Parse(e.to_string()))?;
+    let statements = parse(sql, dialect).map_err(|e| PolicyError::Parse(e.to_string()))?;
 
     match statements.len() {
         0 => return Err(PolicyError::Empty),
