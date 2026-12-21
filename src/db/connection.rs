@@ -125,7 +125,7 @@ trait CellText: Row {
 
 /// Cuts `text` to at most `max_bytes` bytes without splitting a character and
 /// appends a marker that names the full size.
-fn cap_cell(mut text: String, max_bytes: usize) -> (String, bool) {
+fn cap_cell(text: String, max_bytes: usize) -> (String, bool) {
     if text.len() <= max_bytes {
         return (text, false);
     }
@@ -134,9 +134,12 @@ fn cap_cell(mut text: String, max_bytes: usize) -> (String, bool) {
     while !text.is_char_boundary(cut) {
         cut -= 1;
     }
-    text.truncate(cut);
-    text.push_str(&format!("… [truncated, {total} bytes in all]"));
-    (text, true)
+    let marker = format!("… [truncated, {total} bytes in all]");
+    // A new string, so the cut text's allocation is freed.
+    let mut out = String::with_capacity(cut + marker.len());
+    out.push_str(&text[..cut]);
+    out.push_str(&marker);
+    (out, true)
 }
 
 impl CellText for AnyRow {
@@ -834,7 +837,19 @@ where
         let mut cut_cells = 0;
         let mut row_bytes = 0usize;
         for i in 0..out.columns.len() {
-            let (text, cut) = row.cell_text(i, limits.max_cell_bytes);
+            // The first row is always kept, so bound it here: once it has
+            // used the result cap, its remaining cells shrink to the marker.
+            let cell_cap = if out.rows.is_empty() {
+                limits
+                    .max_cell_bytes
+                    .min(limits.max_result_bytes.saturating_sub(row_bytes))
+            } else {
+                limits.max_cell_bytes
+            };
+            let (text, cut) = row.cell_text(i, cell_cap);
+            if cut && cell_cap < limits.max_cell_bytes {
+                out.bytes_cut = true;
+            }
             row_bytes = row_bytes.saturating_add(text.len());
             cut_cells += usize::from(cut);
             cells.push(text);
@@ -1146,6 +1161,31 @@ mod tests {
         assert!(t.starts_with("… [truncated"), "{t}");
         // At the cap is not cut.
         assert_eq!(cap_cell("あい".to_string(), 6), ("あい".to_string(), false));
+    }
+
+    #[test]
+    fn cap_cell_frees_the_cut_memory() {
+        let big = "x".repeat(1_000_000);
+        let (t, cut) = cap_cell(big, 1000);
+        assert!(cut);
+        assert!(t.capacity() <= 1000 + 64 + 16, "capacity {}", t.capacity());
+    }
+
+    #[tokio::test]
+    async fn one_wide_first_row_stays_under_the_result_cap() {
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        let cols: Vec<String> = (0..200)
+            .map(|i| format!("replace(hex(zeroblob(15000)), '0', 'a') AS c{i}"))
+            .collect();
+        db.set_byte_limits(1_000_000, 1024 * 1024);
+        let r = db
+            .execute_query(&format!("SELECT {}", cols.join(", ")))
+            .await
+            .unwrap();
+        assert_eq!(r.rows.len(), 1);
+        let total: usize = r.rows[0].iter().map(|c| c.len()).sum();
+        assert!(total <= 1024 * 1024 + 200 * 64, "total {total}");
+        assert!(r.bytes_truncated);
     }
 
     #[tokio::test]

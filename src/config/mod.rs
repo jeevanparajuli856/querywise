@@ -14,9 +14,13 @@ pub struct AppConfig {
     pub max_rows: Option<usize>,
     /// Seconds one query may run. Missing or 0 means the default (30).
     pub statement_timeout_secs: Option<u64>,
-    /// Most bytes of text one cell keeps. Missing or 0 means the default (65536).
+    /// Most bytes of text one cell keeps, not counting the "… [truncated, N
+    /// bytes in all]" marker added on top. Missing or 0 means the default
+    /// (65536). There is no upper bound: a very large value turns the cap off.
     pub max_cell_bytes: Option<usize>,
-    /// Most bytes of text one result keeps. Missing or 0 means the default (16 MiB).
+    /// Most bytes of cell text one result keeps, not counting column names or
+    /// markers. Missing or 0 means the default (16 MiB). There is no upper
+    /// bound: a very large value turns the cap off.
     pub max_result_bytes: Option<usize>,
 }
 
