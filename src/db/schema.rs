@@ -17,21 +17,6 @@ pub struct SchemaInfo {
     pub first_error: Option<String>,
 }
 
-/// `s` as it can appear in SQL: bare when it is a plain lowercase identifier,
-/// else double-quoted with embedded quotes doubled.
-fn ident(s: &str) -> String {
-    let mut chars = s.chars();
-    let plain = chars
-        .next()
-        .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
-        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
-    if plain {
-        s.to_string()
-    } else {
-        format!("\"{}\"", s.replace('"', "\"\""))
-    }
-}
-
 #[derive(Debug, Clone, Serialize)]
 pub struct TableInfo {
     pub name: String,
@@ -60,39 +45,69 @@ pub struct ColumnInfo {
 }
 
 impl SchemaInfo {
-    /// The name to show for `table`: bare when it is unambiguous, `schema.name`
-    /// when its schema is not the first in the list (the list is in
-    /// `search_path` order) or the same name exists in more than one schema.
-    pub fn display_name(&self, table: &TableInfo) -> String {
-        let Some(schema) = &table.schema else {
-            return ident(&table.name);
-        };
+    /// `s` as an identifier for this database: always quoted, with the
+    /// dialect's quote character (backtick on MySQL, `"` elsewhere) doubled
+    /// inside. Bare names are not safe: reserved words (`user`, `order`) and
+    /// mixed-case names need the quotes, and MySQL reads `"x"` as a string.
+    fn quote(&self, s: &str) -> String {
+        let q = if self.db_type == "mysql" { '`' } else { '"' };
+        let doubled = format!("{q}{q}");
+        format!("{q}{}{q}", s.replace(q, &doubled))
+    }
+
+    /// Whether `table` needs its schema in front: its schema is not the
+    /// first in the list (the list is in `search_path` order) or the same
+    /// name exists in more than one schema.
+    fn qualified<'a>(&self, table: &'a TableInfo) -> Option<&'a str> {
+        let schema = table.schema.as_ref()?;
         let first = self.tables.first().and_then(|t| t.schema.as_ref());
         let dup = self.tables.iter().filter(|t| t.name == table.name).count() > 1;
-        if dup || first != Some(schema) {
-            format!("{}.{}", ident(schema), ident(&table.name))
-        } else {
-            ident(&table.name)
+        (dup || first != Some(schema)).then_some(schema.as_str())
+    }
+
+    /// The name to show for `table`, unquoted: bare when it is unambiguous,
+    /// `schema.name` when it needs its schema.
+    pub fn display_name(&self, table: &TableInfo) -> String {
+        match self.qualified(table) {
+            Some(schema) => format!("{schema}.{}", table.name),
+            None => table.name.clone(),
         }
     }
 
-    /// A line for the schema panel when the list or its columns are incomplete.
+    /// The name of `table` as SQL, every part quoted.
+    fn sql_name(&self, table: &TableInfo) -> String {
+        match self.qualified(table) {
+            Some(schema) => format!("{}.{}", self.quote(schema), self.quote(&table.name)),
+            None => self.quote(&table.name),
+        }
+    }
+
+    /// A short line for the schema panel when the list or its columns are
+    /// incomplete. The reason is in [`error_line`](Self::error_line).
     pub fn notice(&self) -> Option<String> {
         let mut parts = vec![];
         if self.truncated {
             parts.push("Table list incomplete (catalog row cap reached)".to_string());
         }
         if self.warnings > 0 {
-            let mut m = format!(
+            parts.push(format!(
                 "{} table(s) have incomplete or missing columns",
                 self.warnings
-            );
-            if let Some(e) = &self.first_error {
-                m.push_str(&format!(" ({e})"));
-            }
-            parts.push(m);
+            ));
         }
         (!parts.is_empty()).then(|| parts.join("; "))
+    }
+
+    /// The first error behind the warnings: its first non-empty line, at most
+    /// 120 characters.
+    pub fn error_line(&self) -> Option<String> {
+        let line = self
+            .first_error
+            .as_deref()?
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())?;
+        Some(line.chars().take(120).collect())
     }
 
     pub fn to_ddl(&self) -> String {
@@ -112,21 +127,28 @@ impl SchemaInfo {
             ddl.push('\n');
         }
         for table in &self.tables {
-            let name = self.display_name(table);
+            let name = self.sql_name(table);
+            // The comment is one line of text: control characters in a name
+            // (a newline would end the comment) become `?`.
+            let shown: String = self
+                .display_name(table)
+                .chars()
+                .map(|c| if c.is_control() { '?' } else { c })
+                .collect();
             let what = match table.kind {
                 TableKind::Table => "Table",
                 TableKind::View => "View (read only)",
             };
             match table.row_count {
-                Some(n) => ddl.push_str(&format!("-- {what}: {name} (~{n} rows)\n")),
-                None => ddl.push_str(&format!("-- {what}: {name}\n")),
+                Some(n) => ddl.push_str(&format!("-- {what}: {shown} (~{n} rows)\n")),
+                None => ddl.push_str(&format!("-- {what}: {shown}\n")),
             }
             ddl.push_str(&format!("CREATE TABLE {name} (\n"));
             let cols: Vec<String> = table
                 .columns
                 .iter()
                 .map(|c| {
-                    let mut parts = format!("  {} {}", c.name, c.data_type);
+                    let mut parts = format!("  {} {}", self.quote(&c.name), c.data_type);
                     if c.is_primary_key {
                         parts.push_str(" PRIMARY KEY");
                     }
@@ -167,6 +189,20 @@ mod tests {
         }
     }
 
+    fn with_db(mut s: SchemaInfo, db_type: &str) -> SchemaInfo {
+        s.db_type = db_type.into();
+        s
+    }
+
+    fn col(name: &str) -> ColumnInfo {
+        ColumnInfo {
+            name: name.into(),
+            data_type: "text".into(),
+            is_nullable: true,
+            is_primary_key: false,
+        }
+    }
+
     #[test]
     fn same_name_in_two_schemas_is_qualified() {
         let s = info(
@@ -179,10 +215,10 @@ mod tests {
             false,
         );
         let ddl = s.to_ddl();
-        assert!(ddl.contains("CREATE TABLE public.users ("), "{ddl}");
-        assert!(ddl.contains("CREATE TABLE app.users ("), "{ddl}");
-        assert!(ddl.contains("CREATE TABLE app.logs ("), "{ddl}");
-        assert!(ddl.contains("CREATE TABLE orders ("), "{ddl}");
+        assert!(ddl.contains("CREATE TABLE \"public\".\"users\" ("), "{ddl}");
+        assert!(ddl.contains("CREATE TABLE \"app\".\"users\" ("), "{ddl}");
+        assert!(ddl.contains("CREATE TABLE \"app\".\"logs\" ("), "{ddl}");
+        assert!(ddl.contains("CREATE TABLE \"orders\" ("), "{ddl}");
         assert_eq!(s.display_name(&s.tables[1]), "orders");
         assert_eq!(s.display_name(&s.tables[2]), "app.users");
     }
@@ -196,9 +232,10 @@ mod tests {
     }
 
     #[test]
-    fn notice_reports_truncation_and_warnings() {
+    fn notice_is_short_and_the_error_is_separate() {
         let mut s = info(vec![], false);
         assert_eq!(s.notice(), None);
+        assert_eq!(s.error_line(), None);
         s.warnings = 2;
         assert_eq!(
             s.notice().unwrap(),
@@ -210,12 +247,23 @@ mod tests {
             n.contains("Table list incomplete (catalog row cap reached)"),
             "{n}"
         );
-        assert!(
-            n.contains("2 table(s) have incomplete or missing columns"),
-            "{n}"
-        );
         s.first_error = Some("no such table: main.t".into());
-        assert!(s.notice().unwrap().contains("no such table: main.t"));
+        assert!(!s.notice().unwrap().contains("no such table"));
+        assert_eq!(s.error_line().unwrap(), "no such table: main.t");
+    }
+
+    #[test]
+    fn error_line_is_the_first_line_cut_to_120_chars() {
+        let mut s = info(vec![], false);
+        s.first_error = Some("first line\nsecond line".into());
+        assert_eq!(s.error_line().unwrap(), "first line");
+        s.first_error = Some("x".repeat(500));
+        let l = s.error_line().unwrap();
+        assert_eq!(l.chars().count(), 120, "{l}");
+        s.first_error = Some("\n\nlate".into());
+        assert_eq!(s.error_line().unwrap(), "late");
+        s.first_error = Some("  ".into());
+        assert_eq!(s.error_line(), None);
     }
 
     #[test]
@@ -236,7 +284,55 @@ mod tests {
     }
 
     #[test]
-    fn odd_names_are_quoted() {
+    fn postgres_ddl_quotes_reserved_and_mixed_case_names() {
+        let mut user = t(Some("public"), "user", TableKind::Table);
+        user.columns = vec![col("order"), col("Name")];
+        let s = info(vec![user, t(Some("Foo"), "bar", TableKind::Table)], false);
+        let ddl = s.to_ddl();
+        assert!(ddl.contains("CREATE TABLE \"user\" ("), "{ddl}");
+        assert!(ddl.contains("  \"order\" text"), "{ddl}");
+        assert!(ddl.contains("  \"Name\" text"), "{ddl}");
+        assert!(ddl.contains("CREATE TABLE \"Foo\".\"bar\" ("), "{ddl}");
+    }
+
+    #[test]
+    fn mysql_ddl_uses_backticks() {
+        let mut o = t(Some("shop"), "Orders", TableKind::Table);
+        o.columns = vec![col("key")];
+        let s = with_db(info(vec![o], false), "mysql");
+        let ddl = s.to_ddl();
+        assert!(ddl.contains("CREATE TABLE `Orders` ("), "{ddl}");
+        assert!(ddl.contains("  `key` text"), "{ddl}");
+        assert!(!ddl.contains('"'), "{ddl}");
+    }
+
+    #[test]
+    fn sqlite_ddl_uses_double_quotes() {
+        let s = with_db(
+            info(vec![t(None, "a b", TableKind::Table)], false),
+            "sqlite",
+        );
+        assert!(s.to_ddl().contains("CREATE TABLE \"a b\" ("));
+    }
+
+    #[test]
+    fn embedded_quote_characters_are_doubled() {
+        let mut w = t(None, "we\"ird", TableKind::Table);
+        w.columns = vec![col("c\"d")];
+        let s = with_db(info(vec![w], false), "sqlite");
+        let ddl = s.to_ddl();
+        assert!(ddl.contains("CREATE TABLE \"we\"\"ird\" ("), "{ddl}");
+        assert!(ddl.contains("  \"c\"\"d\" text"), "{ddl}");
+        let mut w = t(Some("d"), "we`ird", TableKind::Table);
+        w.columns = vec![col("c`d")];
+        let s = with_db(info(vec![w], false), "mysql");
+        let ddl = s.to_ddl();
+        assert!(ddl.contains("CREATE TABLE `we``ird` ("), "{ddl}");
+        assert!(ddl.contains("  `c``d` text"), "{ddl}");
+    }
+
+    #[test]
+    fn tui_names_are_unquoted() {
         let s = info(
             vec![
                 t(Some("public"), "a", TableKind::Table),
@@ -245,9 +341,29 @@ mod tests {
             ],
             false,
         );
-        assert_eq!(s.display_name(&s.tables[1]), "\"Foo\".bar");
-        assert_eq!(s.display_name(&s.tables[2]), "\"Foo\".\"we\"\"ird\"");
+        assert_eq!(s.display_name(&s.tables[1]), "Foo.bar");
+        assert_eq!(s.display_name(&s.tables[2]), "Foo.we\"ird");
         let s = info(vec![t(None, "My Table", TableKind::Table)], false);
-        assert_eq!(s.display_name(&s.tables[0]), "\"My Table\"");
+        assert_eq!(s.display_name(&s.tables[0]), "My Table");
+    }
+
+    #[test]
+    fn ddl_comment_replaces_control_characters() {
+        let s = info(
+            vec![t(None, "a\nDROP TABLE x;\r\u{7}b", TableKind::Table)],
+            false,
+        );
+        let ddl = s.to_ddl();
+        for line in ddl.lines() {
+            if line.starts_with("-- Table:") {
+                assert_eq!(line, "-- Table: a?DROP TABLE x;??b");
+            }
+        }
+        assert!(ddl.contains("-- Table: a?DROP TABLE x;??b\n"), "{ddl:?}");
+        // The identifier itself keeps the real characters, quoted.
+        assert!(
+            ddl.contains("CREATE TABLE \"a\nDROP TABLE x;\r\u{7}b\" ("),
+            "{ddl:?}"
+        );
     }
 }

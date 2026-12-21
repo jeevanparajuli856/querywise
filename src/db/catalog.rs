@@ -9,10 +9,11 @@
 //! figure is the planner's estimate (`pg_class.reltuples`,
 //! `information_schema.tables.table_rows`) or absent.
 
-use super::connection::{Database, QueryResult};
+use super::connection::{Database, QueryError, QueryResult};
 use super::schema::{ColumnInfo, SchemaInfo, TableInfo, TableKind};
 use anyhow::{anyhow, Result};
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 /// One table or view in the list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,29 +130,139 @@ impl Columns {
 /// Per-table fallback reads: the columns, or the error text.
 type Fallback = HashMap<Key, std::result::Result<Vec<ColumnInfo>, String>>;
 
-/// Reads the schema: the table list, then every column in one more read (the
-/// fast path). If that read fails or is cut short, the tables left without
-/// (all) their columns are read one by one, up to the catalog row cap.
-pub async fn load_schema(db: &Database) -> Result<SchemaInfo> {
-    load_schema_with(db, super::connection::CATALOG_MAX_ROWS).await
+/// Most per-table fallback reads in one schema load.
+const FALLBACK_MAX_READS: usize = 200;
+/// Consecutive timeouts or connection errors after which the fallback stops.
+const FALLBACK_ABORT_AFTER: usize = 3;
+
+/// Bounds on the per-table fallback reads.
+#[derive(Debug, Clone, Copy)]
+struct FallbackLimits {
+    max_reads: usize,
+    /// Time for all the fallback reads together.
+    deadline: Duration,
+    abort_after: usize,
 }
 
-async fn load_schema_with(db: &Database, max_fallback_reads: usize) -> Result<SchemaInfo> {
+impl FallbackLimits {
+    /// The caps for `db`: twice its statement timeout in all.
+    fn for_db(db: &Database) -> Self {
+        Self {
+            max_reads: FALLBACK_MAX_READS,
+            deadline: db.timeout().saturating_mul(2),
+            abort_after: FALLBACK_ABORT_AFTER,
+        }
+    }
+}
+
+/// True for errors that say the database is not answering (a timeout, no free
+/// connection, a broken connection), not that one table is bad.
+fn is_stuck(err: &anyhow::Error) -> bool {
+    if let Some(q) = err.downcast_ref::<QueryError>() {
+        return matches!(q, QueryError::Timeout { .. } | QueryError::Busy);
+    }
+    matches!(
+        err.downcast_ref::<sqlx::Error>(),
+        Some(
+            sqlx::Error::Io(_)
+                | sqlx::Error::Tls(_)
+                | sqlx::Error::PoolTimedOut
+                | sqlx::Error::PoolClosed
+                | sqlx::Error::WorkerCrashed
+        )
+    )
+}
+
+/// Reads `keys` one by one with `read`, within `lim`. Returns the reads done
+/// and, if it stopped before the end, why. Tables not read are left out of
+/// the result.
+async fn read_fallback<F, Fut>(
+    keys: Vec<Key>,
+    lim: FallbackLimits,
+    mut read: F,
+) -> (Fallback, Option<String>)
+where
+    F: FnMut(Key) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<ColumnInfo>>>,
+{
+    let mut out = Fallback::new();
+    let total = keys.len();
+    let start = Instant::now();
+    let mut stuck = 0;
+    let mut stop = None;
+    for key in keys {
+        if out.len() >= lim.max_reads {
+            stop = Some(format!(
+                "only the first {} tables were read one by one",
+                lim.max_reads
+            ));
+            break;
+        }
+        let Some(left) = lim.deadline.checked_sub(start.elapsed()) else {
+            stop = Some("reading the tables one by one took too long".to_string());
+            break;
+        };
+        let r = match tokio::time::timeout(left, read(key.clone())).await {
+            Ok(r) => r,
+            Err(_) => {
+                stop = Some("reading the tables one by one took too long".to_string());
+                break;
+            }
+        };
+        let r = match r {
+            Ok(cols) => {
+                stuck = 0;
+                Ok(cols)
+            }
+            Err(e) => {
+                if is_stuck(&e) {
+                    stuck += 1;
+                } else {
+                    stuck = 0;
+                }
+                let msg = format!("{e:#}");
+                if stuck >= lim.abort_after {
+                    out.insert(key, Err(msg));
+                    stop = Some(format!(
+                        "stopped after {} timeouts or connection errors in a row",
+                        lim.abort_after
+                    ));
+                    break;
+                }
+                Err(msg)
+            }
+        };
+        out.insert(key, r);
+    }
+    debug_assert!(out.len() <= total);
+    (out, stop)
+}
+
+/// Reads the schema: the table list, then every column in one more read (the
+/// fast path). If that read fails or is cut short, the tables left without
+/// (all) their columns are read one by one, within [`FallbackLimits`]. Tables
+/// the fallback did not reach are kept with no columns and counted.
+pub async fn load_schema(db: &Database) -> Result<SchemaInfo> {
+    load_schema_with(db, FallbackLimits::for_db(db)).await
+}
+
+async fn load_schema_with(db: &Database, lim: FallbackLimits) -> Result<SchemaInfo> {
     let list = list_tables(db).await?;
     let cols = all_columns(db).await;
-    let mut fallback = Fallback::new();
-    for (schema, name) in needing_fallback(&list, &cols)
-        .into_iter()
-        .take(max_fallback_reads)
-    {
+    let keys = needing_fallback(&list, &cols);
+    let (fallback, stop) = read_fallback(keys, lim, |(schema, name)| async move {
         let schema_arg = (!schema.is_empty()).then_some(schema.as_str());
-        let r = describe_table(db, schema_arg, &name)
+        describe_table(db, schema_arg, &name)
             .await
             .map(|d| d.columns)
-            .map_err(|e| format!("{e:#}"));
-        fallback.insert((schema, name), r);
+    })
+    .await;
+    let mut info = assemble(db.db_type.clone(), list, cols, fallback);
+    if let Some(why) = stop {
+        // The stop reason is the more useful line than the first read error.
+        info.first_error = Some(format!("columns are incomplete: {why}"));
     }
-    Ok(assemble(db.db_type.clone(), list, cols, fallback))
+    Ok(info)
 }
 
 /// Tables that need a read of their own: those with no columns (or, at a cut,
@@ -227,14 +338,14 @@ async fn all_columns(db: &Database) -> Columns {
 ///   (no warning).
 /// - A table that got only some of its columns (last at a cut) is kept and
 ///   counted.
-/// - A table that needed a fallback read but did not get one (fallback cap
-///   reached) ends the list: the rest is dropped and `truncated` is set.
+/// - A table that needed a fallback read but did not get one (the fallback
+///   stopped early) is kept with no columns and counted.
 fn assemble(db_type: String, list: TableList, cols: Columns, mut fallback: Fallback) -> SchemaInfo {
     let complete = cols.complete();
     let mut first_error = cols.error.clone();
     let mut map = cols.map;
     let mut warnings = 0;
-    let mut truncated = list.truncated;
+    let truncated = list.truncated;
     let mut tables = Vec::with_capacity(list.tables.len());
     for entry in list.tables {
         let key = (entry.schema.clone().unwrap_or_default(), entry.name.clone());
@@ -256,9 +367,10 @@ fn assemble(db_type: String, list: TableList, cols: Columns, mut fallback: Fallb
                     c
                 }
                 None if complete => vec![],
+                // Needed a fallback read and did not get one.
                 None => {
-                    truncated = true;
-                    break;
+                    warnings += 1;
+                    vec![]
                 }
             }
         };
@@ -721,7 +833,7 @@ mod tests {
         assert_eq!(s.warnings, 1);
         assert!(!s.truncated);
         assert_eq!(s.first_error.as_deref(), Some("boom"));
-        assert!(s.notice().unwrap().contains("boom"));
+        assert_eq!(s.error_line().as_deref(), Some("boom"));
     }
 
     #[test]
@@ -766,7 +878,7 @@ mod tests {
     }
 
     #[test]
-    fn fallback_cap_stops_the_list_and_marks_truncated() {
+    fn tables_the_fallback_did_not_reach_are_kept_without_columns_and_counted() {
         let l = list(vec![
             entry(Some("d"), "a"),
             entry(Some("d"), "b"),
@@ -779,8 +891,105 @@ mod tests {
         let mut fb = Fallback::new();
         fb.insert(key("d", "a"), Ok(vec![col("x")]));
         let s = assemble("mysql".into(), l, cols, fb);
-        assert_eq!(s.tables.len(), 1);
-        assert!(s.truncated);
+        let names: Vec<_> = s.tables.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["a", "b", "c"]);
+        assert_eq!(s.tables[0].columns.len(), 1);
+        assert!(s.tables[1].columns.is_empty() && s.tables[2].columns.is_empty());
+        assert_eq!(s.warnings, 2);
+        assert!(!s.truncated);
+    }
+
+    fn lim(max_reads: usize, deadline_ms: u64) -> FallbackLimits {
+        FallbackLimits {
+            max_reads,
+            deadline: Duration::from_millis(deadline_ms),
+            abort_after: 3,
+        }
+    }
+
+    fn keys(n: usize) -> Vec<Key> {
+        (0..n).map(|i| key("d", &format!("t{i}"))).collect()
+    }
+
+    fn timeout_err() -> anyhow::Error {
+        QueryError::Timeout {
+            after: Duration::from_secs(30),
+        }
+        .into()
+    }
+
+    #[tokio::test]
+    async fn fallback_stops_at_the_read_cap() {
+        let calls = std::cell::Cell::new(0);
+        let (fb, stop) = read_fallback(keys(5), lim(2, 10_000), |_| {
+            calls.set(calls.get() + 1);
+            async { Ok(vec![]) }
+        })
+        .await;
+        assert_eq!(calls.get(), 2);
+        assert_eq!(fb.len(), 2);
+        assert!(stop.unwrap().contains("first 2 tables"));
+    }
+
+    #[tokio::test]
+    async fn fallback_aborts_after_three_timeouts_in_a_row() {
+        let calls = std::cell::Cell::new(0);
+        let (fb, stop) = read_fallback(keys(10), lim(100, 10_000), |_| {
+            calls.set(calls.get() + 1);
+            async { Err(timeout_err()) }
+        })
+        .await;
+        assert_eq!(calls.get(), 3);
+        assert_eq!(fb.len(), 3);
+        assert!(stop.unwrap().contains("in a row"));
+    }
+
+    #[tokio::test]
+    async fn fallback_keeps_going_when_timeouts_are_not_consecutive() {
+        let calls = std::cell::Cell::new(0);
+        let (fb, stop) = read_fallback(keys(9), lim(100, 10_000), |_| {
+            let n = calls.get();
+            calls.set(n + 1);
+            async move {
+                if n % 3 == 2 {
+                    Ok(vec![])
+                } else {
+                    Err(timeout_err())
+                }
+            }
+        })
+        .await;
+        assert_eq!(fb.len(), 9);
+        assert!(stop.is_none());
+    }
+
+    #[tokio::test]
+    async fn fallback_ordinary_errors_do_not_abort() {
+        let (fb, stop) = read_fallback(keys(10), lim(100, 10_000), |_| async {
+            Err(anyhow!("no such table: d.x"))
+        })
+        .await;
+        assert_eq!(fb.len(), 10);
+        assert!(stop.is_none());
+    }
+
+    #[tokio::test]
+    async fn fallback_stops_at_the_deadline() {
+        let (fb, stop) = read_fallback(keys(50), lim(100, 60), |_| async {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            Ok(vec![])
+        })
+        .await;
+        assert!(!fb.is_empty() && fb.len() < 10, "{}", fb.len());
+        assert!(stop.unwrap().contains("too long"));
+    }
+
+    #[test]
+    fn busy_and_timeout_count_as_stuck_but_plain_errors_do_not() {
+        assert!(is_stuck(&timeout_err()));
+        assert!(is_stuck(&QueryError::Busy.into()));
+        assert!(is_stuck(&sqlx::Error::PoolTimedOut.into()));
+        assert!(!is_stuck(&anyhow!("no such table")));
     }
 
     #[tokio::test]
@@ -799,9 +1008,14 @@ mod tests {
             .await
             .unwrap();
         db.execute_query("DROP TABLE base").await.unwrap();
-        let s = load_schema_with(&db, 2).await.unwrap();
-        assert_eq!(s.tables.len(), 2);
-        assert!(s.truncated);
+        let s = load_schema_with(&db, lim(2, 10_000)).await.unwrap();
+        // t0 and t1 were read; t2, t3 and zbroken were not reached.
+        assert_eq!(s.tables.len(), 5);
+        assert_eq!(s.tables[0].columns.len(), 1);
+        assert!(s.tables[2].columns.is_empty());
+        assert_eq!(s.warnings, 3);
+        assert!(!s.truncated);
+        assert!(s.error_line().unwrap().contains("columns are incomplete"));
     }
 
     #[tokio::test]

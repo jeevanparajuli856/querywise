@@ -366,7 +366,7 @@ impl Database {
             .store(max_result_bytes.max(1), Ordering::SeqCst);
     }
 
-    fn timeout(&self) -> Duration {
+    pub(crate) fn timeout(&self) -> Duration {
         Duration::from_millis(self.timeout_ms.load(Ordering::SeqCst))
     }
 

@@ -112,6 +112,12 @@ fn render_schema_panel(frame: &mut Frame, app: &App, area: Rect) {
             format!(" ! {notice}"),
             Style::default().fg(Color::Yellow),
         ))));
+        if let Some(e) = app.schema.error_line() {
+            items.push(ListItem::new(Line::from(Span::styled(
+                format!("   {e}"),
+                Style::default().fg(Color::Yellow),
+            ))));
+        }
     }
 
     frame.render_widget(
