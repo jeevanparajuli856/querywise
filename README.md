@@ -104,7 +104,7 @@ querywise -f ./data.db -e "SELECT count(*) FROM users"
 
 `--model` only applies to Ollama. The model is picked in this order: `ollama_model` in config.toml, then `--model`, then the `OLLAMA_MODEL` environment variable. Anthropic and OpenAI use a fixed model.
 
-Type a question or plain SQL and press `Enter`. Input whose first letters spell a SQL keyword (`SELECT`, `WITH`, `SHOW`, `EXPLAIN`, `DESCRIBE` and a few more) runs as SQL; anything else goes to the AI. For now that means questions like "show me…", "describe the users table" or "updates since Monday" are read as SQL, so start them another way ("which…", "list…") until [#76](https://github.com/rohitgollarahalli/querywise/issues/76) is fixed.
+Type a question or plain SQL and press `Enter`. Input whose first letters spell a SQL keyword (`SELECT`, `WITH`, `SHOW`, `EXPLAIN`, `DESCRIBE` and a few more) runs as SQL; anything else goes to the AI. For now that means questions like "show me…", "describe the users table" or "updates since Monday" are read as SQL, so start them another way ("which…", "list…") until [#51](https://github.com/rohitgollarahalli/querywise/issues/51) is fixed.
 
 ## Usage
 
