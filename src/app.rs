@@ -15,7 +15,9 @@ use crate::db::bookmarks::BookmarkManager;
 use crate::db::explain::{explain_sql, parse_explain_output, validate_plan_input};
 use crate::db::{Database, HistoryEntry, QueryHistory, SchemaInfo};
 use crate::gate::Gate;
+use crate::policy::{self, DbKind};
 use crate::ui;
+use sqlparser::ast::Statement;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Panel {
@@ -839,19 +841,7 @@ impl App {
     }
 
     fn looks_like_sql(&self, input: &str) -> bool {
-        let u = input.trim().to_uppercase();
-        u.starts_with("SELECT")
-            || u.starts_with("INSERT")
-            || u.starts_with("UPDATE")
-            || u.starts_with("DELETE")
-            || u.starts_with("CREATE")
-            || u.starts_with("ALTER")
-            || u.starts_with("DROP")
-            || u.starts_with("WITH")
-            || u.starts_with("EXPLAIN")
-            || u.starts_with("SHOW")
-            || u.starts_with("DESCRIBE")
-            || u.starts_with("PRAGMA")
+        DbKind::from_db_type(self.db.db_type()).is_some_and(|kind| looks_like_sql(input, kind))
     }
 
     fn cycle_panel(&mut self) {
@@ -862,6 +852,37 @@ impl App {
             Panel::Results => Panel::Schema,
             Panel::QueryInput => Panel::AiChat,
         };
+    }
+}
+
+const SQL_KEYWORDS: &[&str] = &[
+    "SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "ALTER", "DROP", "WITH", "EXPLAIN", "SHOW",
+    "DESCRIBE", "PRAGMA",
+];
+
+/// True if `input` starts with a SQL keyword and parses as SQL for `kind`.
+/// Questions such as "create a list of ..." fail the parse and go to the AI.
+fn looks_like_sql(input: &str, kind: DbKind) -> bool {
+    let first = input
+        .trim_start()
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .next()
+        .unwrap_or_default();
+    if !SQL_KEYWORDS.iter().any(|k| first.eq_ignore_ascii_case(k)) {
+        return false;
+    }
+    // sqlparser only accepts a literal in `PRAGMA name(arg)`; SQLite also
+    // takes a bare name, as in `PRAGMA table_info(t)`.
+    if first.eq_ignore_ascii_case("PRAGMA") {
+        return true;
+    }
+    match policy::parse(input, kind) {
+        // sqlparser's fallback for SHOW takes any words ("show me users ..."),
+        // so only a single setting name counts as SQL there.
+        Ok(statements) => !statements
+            .iter()
+            .any(|s| matches!(s, Statement::ShowVariable { variable } if variable.len() > 1)),
+        Err(_) => false,
     }
 }
 
@@ -916,6 +937,39 @@ mod tests {
         );
         assert!(export_status(3, "a.csv", 1, false).contains("1 cell was shortened"));
         assert!(export_status(3, "a.csv", 0, true).contains("max_result_bytes"));
+    }
+
+    #[test]
+    fn looks_like_sql_accepts_sql() {
+        for kind in [DbKind::Postgres, DbKind::MySql, DbKind::Sqlite] {
+            for sql in [
+                "SELECT 1",
+                "select * from t",
+                "WITH c AS (SELECT 1) SELECT * FROM c",
+                "EXPLAIN SELECT 1",
+            ] {
+                assert!(looks_like_sql(sql, kind), "{sql} ({kind:?})");
+            }
+        }
+        assert!(looks_like_sql("SHOW TABLES", DbKind::MySql));
+        assert!(looks_like_sql("PRAGMA table_info(t)", DbKind::Sqlite));
+    }
+
+    #[test]
+    fn looks_like_sql_rejects_questions() {
+        for kind in [DbKind::Postgres, DbKind::MySql, DbKind::Sqlite] {
+            for q in [
+                "show me users who signed up this week",
+                "with the most orders, which customers ...",
+                "create a list of ...",
+                "update me on ...",
+                "select the top 5 ...",
+                "describe the orders table",
+                "show me users who signed up this week but never placed an order",
+            ] {
+                assert!(!looks_like_sql(q, kind), "{q} ({kind:?})");
+            }
+        }
     }
 
     #[test]
