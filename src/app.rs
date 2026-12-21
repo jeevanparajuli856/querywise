@@ -60,8 +60,8 @@ pub struct App {
 impl App {
     pub async fn new(conn_url: String, ai_provider: String) -> Result<Self> {
         let db = Database::connect(&conn_url).await?;
-        let schema = db.introspect().await?;
         let (config, config_warning) = AppConfig::load_with_warning();
+        // Limits first: the schema read runs under the same timeout as queries.
         db.set_limits(
             config.resolved_max_rows(),
             config.resolved_statement_timeout(),
@@ -70,6 +70,7 @@ impl App {
             config.resolved_max_cell_bytes(),
             config.resolved_max_result_bytes(),
         );
+        let schema = db.introspect().await?;
         let ai_agent = AiProvider::from_config(&ai_provider, &config)
             .ok()
             .map(AiAgent::new);

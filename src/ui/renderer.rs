@@ -78,9 +78,13 @@ fn render_schema_panel(frame: &mut Frame, app: &App, area: Rect) {
             };
             items.push(ListItem::new(Line::from(vec![
                 Span::styled(" ", Style::default()),
-                Span::styled(&t.name, ts),
+                Span::styled(app.schema.display_name(t), ts),
                 Span::styled(
-                    format!(" ({})", t.row_count),
+                    match (t.kind, t.row_count) {
+                        (_, Some(n)) => format!(" (~{n})"),
+                        (crate::db::TableKind::View, None) => " (view)".to_string(),
+                        (_, None) => String::new(),
+                    },
                     Style::default().fg(Color::DarkGray),
                 ),
             ])));
@@ -102,6 +106,13 @@ fn render_schema_panel(frame: &mut Frame, app: &App, area: Rect) {
             items
         })
         .collect();
+    let mut items = items;
+    if let Some(notice) = app.schema.notice() {
+        items.push(ListItem::new(Line::from(Span::styled(
+            format!(" ! {notice}"),
+            Style::default().fg(Color::Yellow),
+        ))));
+    }
 
     frame.render_widget(
         List::new(items).block(

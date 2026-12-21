@@ -1,4 +1,5 @@
 pub mod bookmarks;
+pub mod catalog;
 mod connection;
 pub mod explain;
 pub(crate) mod fsutil;
@@ -12,4 +13,4 @@ pub use connection::{
     DEFAULT_MAX_ROWS, DEFAULT_STATEMENT_TIMEOUT,
 };
 pub use history::{HistoryEntry, QueryHistory};
-pub use schema::{ColumnInfo, SchemaInfo, TableInfo};
+pub use schema::{ColumnInfo, SchemaInfo, TableInfo, TableKind};

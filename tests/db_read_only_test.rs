@@ -389,3 +389,39 @@ mod sqlite_layer {
         cleanup(&path);
     }
 }
+
+/// Schema reads on a real server: the table is listed with its columns and
+/// primary key, the row figure is an estimate (never a `COUNT(*)`), and an
+/// unknown or hostile name is refused as a name, not run as SQL.
+#[tokio::test]
+async fn catalog_lists_and_describes_on_postgres() {
+    with_table("QW_TEST_POSTGRES_URL", "cat", catalog_checks).await;
+}
+
+#[tokio::test]
+async fn catalog_lists_and_describes_on_mysql() {
+    with_table("QW_TEST_MYSQL_URL", "cat", catalog_checks).await;
+}
+
+async fn catalog_checks(db: Database, table: String, _is_postgres: bool) {
+    use querywise::db::catalog::{describe_table, list_tables};
+    let list = list_tables(&db).await.unwrap();
+    assert!(
+        list.tables.iter().any(|t| t.name == table),
+        "{table} not listed"
+    );
+    let d = describe_table(&db, None, &table).await.unwrap();
+    let names: Vec<_> = d.columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["id", "name"]);
+    assert!(d.columns[0].is_primary_key && !d.columns[1].is_primary_key);
+    let err = describe_table(&db, None, "x'; DROP TABLE t; --")
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("no such table"), "{err}");
+    // Other tests create and drop tables in parallel: assert on our own table
+    // only, and that a table vanishing mid-load never fails the whole load.
+    let schema = db.introspect().await.unwrap();
+    let mine = schema.tables.iter().find(|t| t.name == table).unwrap();
+    let cols: Vec<_> = mine.columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(cols, ["id", "name"]);
+}

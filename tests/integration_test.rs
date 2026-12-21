@@ -301,7 +301,8 @@ async fn test_in_memory_create_select_star_and_introspect() {
     assert_eq!(r.rows, vec![vec!["1", "2026-03-04 05:06:07", "0"]]);
     let schema = db.introspect().await.unwrap();
     let t = schema.tables.iter().find(|t| t.name == "ev").unwrap();
-    assert_eq!(t.row_count, 1);
+    // The schema read never counts rows; SQLite has no planner estimate.
+    assert_eq!(t.row_count, None);
     let types: Vec<_> = t.columns.iter().map(|c| c.data_type.as_str()).collect();
     assert_eq!(types, ["INTEGER", "DATETIME", "BOOLEAN"]);
 }
@@ -327,4 +328,26 @@ async fn test_value_shown_by_what_is_stored_not_declared_type() {
         .unwrap();
     let r = db.execute_query("SELECT * FROM t").await.unwrap();
     assert_eq!(r.rows, vec![vec!["20260101", "yes", "1.5"]]);
+}
+
+#[tokio::test]
+async fn test_introspect_handles_hostile_names_and_lists_views() {
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    for sql in [
+        r#"CREATE TABLE "we""ird" (a INTEGER, b TEXT)"#,
+        r#"CREATE TABLE "x'; DROP TABLE keep; --" (a INTEGER)"#,
+        "CREATE TABLE keep (a INTEGER, b INTEGER, PRIMARY KEY (a, b))",
+        "CREATE VIEW keep_v AS SELECT a FROM keep",
+    ] {
+        db.execute_query(sql).await.unwrap();
+    }
+    let schema = db.introspect().await.unwrap();
+    let names: Vec<_> = schema.tables.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["keep", "keep_v", "we\"ird", "x'; DROP TABLE keep; --"]
+    );
+    let keep = &schema.tables[0];
+    assert!(keep.columns.iter().all(|c| c.is_primary_key));
+    assert!(db.execute_query("SELECT * FROM keep").await.is_ok());
 }

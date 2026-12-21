@@ -1,4 +1,4 @@
-use super::schema::{ColumnInfo, SchemaInfo, TableInfo};
+use super::schema::SchemaInfo;
 use crate::policy::{check_read_only, DbKind, PolicyError};
 use anyhow::Result;
 use futures_util::TryStreamExt;
@@ -11,6 +11,11 @@ use std::time::Duration;
 
 /// Default cap on rows returned by one query.
 pub const DEFAULT_MAX_ROWS: usize = 1000;
+/// Row cap for schema reads (one row per table or per column). Far above any
+/// real catalog; if it is ever hit, `SchemaInfo::truncated` says so.
+pub(crate) const CATALOG_MAX_ROWS: usize = 100_000;
+/// Byte cap for one schema read.
+pub(crate) const CATALOG_MAX_RESULT_BYTES: usize = 64 * 1024 * 1024;
 /// Default time QueryWise waits for one query before it gives up.
 pub const DEFAULT_STATEMENT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default cap on the text of one cell: 64 KiB. Longer text is cut and marked.
@@ -43,22 +48,6 @@ impl QueryError {
             Some(QueryError::Timeout { .. })
         )
     }
-}
-
-/// Sanitizes a SQL identifier to prevent injection attacks.
-/// Rejects names containing double quotes, null bytes, or backslashes
-/// which could break out of quoted identifier context.
-fn sanitize_identifier(name: &str) -> Result<String> {
-    if name.is_empty() {
-        return Err(anyhow::anyhow!("Empty identifier name"));
-    }
-    if name.contains('"') || name.contains('\0') || name.contains('\\') {
-        return Err(anyhow::anyhow!(
-            "Invalid identifier '{}': contains prohibited characters",
-            name
-        ));
-    }
-    Ok(format!("\"{}\"", name))
 }
 
 /// Holds a pooled connection for one run. Unless the run ended cleanly and
@@ -414,8 +403,8 @@ impl Database {
 
     async fn run(&self, sql: &str, read_only: bool) -> Result<QueryResult> {
         match &self.pool {
-            Pool::Any(pool) => self.run_in(pool, sql, read_only).await,
-            Pool::Sqlite(pool) => self.run_in(pool, sql, read_only).await,
+            Pool::Any(pool) => self.run_in(pool, sql, read_only, &[], false).await,
+            Pool::Sqlite(pool) => self.run_in(pool, sql, read_only, &[], false).await,
         }
     }
 
@@ -424,18 +413,31 @@ impl Database {
         pool: &sqlx::Pool<DB>,
         sql: &str,
         read_only: bool,
+        binds: &[String],
+        catalog: bool,
     ) -> Result<QueryResult>
     where
         DB: sqlx::Database,
         DB::Row: CellText,
         for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,
         for<'q> <DB as sqlx::Database>::Arguments<'q>: IntoArguments<'q, DB>,
+        for<'q> String: sqlx::Encode<'q, DB> + sqlx::Type<DB>,
     {
         let start = std::time::Instant::now();
-        let limits = Limits {
-            max_rows: self.max_rows.load(Ordering::SeqCst),
-            max_cell_bytes: self.max_cell_bytes.load(Ordering::SeqCst),
-            max_result_bytes: self.max_result_bytes.load(Ordering::SeqCst),
+        let limits = if catalog {
+            // A schema read must not be cut by the user's query caps; it has
+            // its own, high ones, and reports when they still apply.
+            Limits {
+                max_rows: CATALOG_MAX_ROWS,
+                max_cell_bytes: self.max_cell_bytes.load(Ordering::SeqCst),
+                max_result_bytes: CATALOG_MAX_RESULT_BYTES,
+            }
+        } else {
+            Limits {
+                max_rows: self.max_rows.load(Ordering::SeqCst),
+                max_cell_bytes: self.max_cell_bytes.load(Ordering::SeqCst),
+                max_result_bytes: self.max_result_bytes.load(Ordering::SeqCst),
+            }
         };
         let timeout = self.timeout();
         // Acquire outside the timeout: the pool has its own acquire timeout,
@@ -449,7 +451,7 @@ impl Database {
         // stays armed, so the connection is closed instead of pooled.
         let fetched = tokio::time::timeout(
             timeout,
-            self.run_on::<DB>(guard.conn(), sql, read_only, limits, timeout),
+            self.run_on::<DB>(guard.conn(), sql, binds, read_only, limits, timeout),
         )
         .await;
         let collected = match fetched {
@@ -499,6 +501,7 @@ impl Database {
         &self,
         conn: &mut DB::Connection,
         sql: &str,
+        binds: &[String],
         read_only: bool,
         limits: Limits,
         timeout: Duration,
@@ -508,6 +511,7 @@ impl Database {
         DB::Row: CellText,
         for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,
         for<'q> <DB as sqlx::Database>::Arguments<'q>: IntoArguments<'q, DB>,
+        for<'q> String: sqlx::Encode<'q, DB> + sqlx::Type<DB>,
     {
         let is_sqlite = self.db_type == "sqlite";
         if is_sqlite {
@@ -529,7 +533,7 @@ impl Database {
                     return (Err(e.into()), false);
                 }
             }
-            let result = collect_capped(sqlx::query::<DB>(sql).fetch(&mut *conn), limits).await;
+            let result = collect_capped(bound::<DB>(sql, binds).fetch(&mut *conn), limits).await;
             // Same reasoning as below: a cut-short stream on Postgres/MySQL
             // leaves the rest of the result in flight, so close the connection.
             let clean = is_sqlite || !result.as_ref().is_ok_and(Collected::cut_short);
@@ -576,7 +580,7 @@ impl Database {
         }
         // The stream is dropped inside `collect_capped`, before the reset below
         // runs on the same connection.
-        let result = collect_capped(sqlx::query::<DB>(sql).fetch(&mut *conn), limits).await;
+        let result = collect_capped(bound::<DB>(sql, binds).fetch(&mut *conn), limits).await;
         if is_sqlite
             && set_sqlite_authorizer(&mut *conn, false, is_sqlite)
                 .await
@@ -595,187 +599,41 @@ impl Database {
         (result, clean)
     }
 
+    /// Runs a schema read (see `catalog`). Always read-only and always under
+    /// the statement timeout and row cap, whatever the safe-mode switch says:
+    /// loading the schema must never be able to write or to hang. Values reach
+    /// the SQL only as bound parameters.
+    pub(crate) async fn run_catalog(&self, sql: &str, binds: &[String]) -> Result<QueryResult> {
+        match &self.pool {
+            Pool::Any(pool) => self.run_in(pool, sql, true, binds, true).await,
+            Pool::Sqlite(pool) => self.run_in(pool, sql, true, binds, true).await,
+        }
+    }
+
+    /// Reads the schema: tables and views with their columns, through the same
+    /// guarded path as queries (see `catalog`). Row counts are planner
+    /// estimates, or `None` where the database has none. A table that
+    /// vanishes mid-load is skipped; a failed column read keeps the table with
+    /// no columns and is counted in `SchemaInfo::warnings`.
     pub async fn introspect(&self) -> Result<SchemaInfo> {
-        let tables = match self.db_type.as_str() {
-            "postgresql" => self.introspect_postgres().await?,
-            "mysql" => self.introspect_mysql().await?,
-            "sqlite" => self.introspect_sqlite().await?,
-            _ => vec![],
-        };
-
-        Ok(SchemaInfo {
-            tables,
-            db_type: self.db_type.clone(),
-        })
+        super::catalog::load_schema(self).await
     }
+}
 
-    async fn introspect_postgres(&self) -> Result<Vec<TableInfo>> {
-        let Pool::Any(pool) = &self.pool else {
-            anyhow::bail!("not a Postgres or MySQL connection");
-        };
-        let table_rows: Vec<AnyRow> = sqlx::query(
-            "SELECT table_name FROM information_schema.tables \
-             WHERE table_schema = 'public' AND table_type = 'BASE TABLE' \
-             ORDER BY table_name",
-        )
-        .fetch_all(pool)
-        .await?;
-
-        let mut tables = Vec::new();
-        for row in &table_rows {
-            let table_name: String = row.try_get("table_name")?;
-            let columns = self.get_postgres_columns(&table_name).await?;
-
-            let safe_name = sanitize_identifier(&table_name)?;
-            let count_row: AnyRow =
-                sqlx::query(&format!("SELECT COUNT(*)::text as cnt FROM {}", safe_name))
-                    .fetch_one(pool)
-                    .await?;
-            let count: String = count_row.try_get("cnt")?;
-
-            tables.push(TableInfo {
-                name: table_name,
-                columns,
-                row_count: count.parse().unwrap_or(0),
-            });
-        }
-        Ok(tables)
+/// A query with `binds` attached in order as text parameters.
+fn bound<'q, DB>(
+    sql: &'q str,
+    binds: &[String],
+) -> sqlx::query::Query<'q, DB, <DB as sqlx::Database>::Arguments<'q>>
+where
+    DB: sqlx::Database,
+    for<'a> String: sqlx::Encode<'a, DB> + sqlx::Type<DB>,
+{
+    let mut q = sqlx::query::<DB>(sql);
+    for b in binds {
+        q = q.bind(b.clone());
     }
-
-    async fn get_postgres_columns(&self, table: &str) -> Result<Vec<ColumnInfo>> {
-        let Pool::Any(pool) = &self.pool else {
-            anyhow::bail!("not a Postgres or MySQL connection");
-        };
-        let rows: Vec<AnyRow> = sqlx::query(
-            "SELECT c.column_name, c.data_type, c.is_nullable, \
-             CASE WHEN pk.column_name IS NOT NULL THEN 'YES' ELSE 'NO' END as is_pk \
-             FROM information_schema.columns c \
-             LEFT JOIN ( \
-               SELECT kcu.column_name FROM information_schema.table_constraints tc \
-               JOIN information_schema.key_column_usage kcu \
-               ON tc.constraint_name = kcu.constraint_name \
-               WHERE tc.constraint_type = 'PRIMARY KEY' AND tc.table_name = $1 \
-             ) pk ON c.column_name = pk.column_name \
-             WHERE c.table_schema = 'public' AND c.table_name = $1 \
-             ORDER BY c.ordinal_position",
-        )
-        .bind(table)
-        .fetch_all(pool)
-        .await?;
-
-        Ok(rows
-            .iter()
-            .map(|r| ColumnInfo {
-                name: r.try_get("column_name").unwrap_or_default(),
-                data_type: r.try_get("data_type").unwrap_or_default(),
-                is_nullable: r.try_get::<String, _>("is_nullable").unwrap_or_default() == "YES",
-                is_primary_key: r.try_get::<String, _>("is_pk").unwrap_or_default() == "YES",
-            })
-            .collect())
-    }
-
-    async fn introspect_mysql(&self) -> Result<Vec<TableInfo>> {
-        let Pool::Any(pool) = &self.pool else {
-            anyhow::bail!("not a Postgres or MySQL connection");
-        };
-        let table_rows: Vec<AnyRow> = sqlx::query(
-            "SELECT table_name FROM information_schema.tables \
-             WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE' \
-             ORDER BY table_name",
-        )
-        .fetch_all(pool)
-        .await?;
-
-        let mut tables = Vec::new();
-        for row in &table_rows {
-            let table_name: String = row.try_get("table_name")?;
-
-            let col_rows: Vec<AnyRow> = sqlx::query(
-                "SELECT column_name, data_type, is_nullable, column_key \
-                 FROM information_schema.columns \
-                 WHERE table_schema = DATABASE() AND table_name = ? \
-                 ORDER BY ordinal_position",
-            )
-            .bind(&table_name)
-            .fetch_all(pool)
-            .await?;
-
-            let columns: Vec<ColumnInfo> = col_rows
-                .iter()
-                .map(|r| ColumnInfo {
-                    name: r.try_get("column_name").unwrap_or_default(),
-                    data_type: r.try_get("data_type").unwrap_or_default(),
-                    is_nullable: r.try_get::<String, _>("is_nullable").unwrap_or_default() == "YES",
-                    is_primary_key: r.try_get::<String, _>("column_key").unwrap_or_default()
-                        == "PRI",
-                })
-                .collect();
-
-            let safe_name = sanitize_identifier(&table_name)?;
-            let count_row: AnyRow = sqlx::query(&format!(
-                "SELECT CAST(COUNT(*) AS CHAR) as cnt FROM {}",
-                safe_name
-            ))
-            .fetch_one(pool)
-            .await?;
-            let count: String = count_row.try_get("cnt")?;
-
-            tables.push(TableInfo {
-                name: table_name,
-                columns,
-                row_count: count.parse().unwrap_or(0),
-            });
-        }
-        Ok(tables)
-    }
-
-    async fn introspect_sqlite(&self) -> Result<Vec<TableInfo>> {
-        let Pool::Sqlite(pool) = &self.pool else {
-            anyhow::bail!("not a SQLite connection");
-        };
-        let table_rows: Vec<SqliteRow> = sqlx::query(
-            "SELECT name FROM sqlite_master \
-             WHERE type = 'table' AND name NOT LIKE 'sqlite_%' \
-             ORDER BY name",
-        )
-        .fetch_all(pool)
-        .await?;
-
-        let mut tables = Vec::new();
-        for row in &table_rows {
-            let table_name: String = row.try_get("name")?;
-
-            let safe_name = sanitize_identifier(&table_name)?;
-
-            let col_rows: Vec<SqliteRow> =
-                sqlx::query(&format!("PRAGMA table_info({})", safe_name))
-                    .fetch_all(pool)
-                    .await?;
-
-            let columns: Vec<ColumnInfo> = col_rows
-                .iter()
-                .map(|r| ColumnInfo {
-                    name: r.try_get("name").unwrap_or_default(),
-                    data_type: r.try_get("type").unwrap_or_default(),
-                    is_nullable: r.try_get::<i64, _>("notnull").unwrap_or(0) == 0,
-                    is_primary_key: r.try_get::<i64, _>("pk").unwrap_or(0) > 0,
-                })
-                .collect();
-
-            let count_row: SqliteRow =
-                sqlx::query(&format!("SELECT COUNT(*) as cnt FROM {}", safe_name))
-                    .fetch_one(pool)
-                    .await?;
-            let count: i64 = count_row.try_get("cnt").unwrap_or(0);
-
-            tables.push(TableInfo {
-                name: table_name,
-                columns,
-                row_count: count,
-            });
-        }
-        Ok(tables)
-    }
+    q
 }
 
 /// The three caps one query runs under.
@@ -956,20 +814,6 @@ impl QueryResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_sanitize_identifier_valid() {
-        assert_eq!(sanitize_identifier("users").unwrap(), "\"users\"");
-        assert_eq!(sanitize_identifier("my_table").unwrap(), "\"my_table\"");
-    }
-
-    #[test]
-    fn test_sanitize_identifier_rejects_injection() {
-        assert!(sanitize_identifier("").is_err());
-        assert!(sanitize_identifier("users\"; DROP TABLE").is_err());
-        assert!(sanitize_identifier("users\0evil").is_err());
-        assert!(sanitize_identifier("users\\evil").is_err());
-    }
 
     fn temp_db_url(name: &str) -> (std::path::PathBuf, String) {
         let path = std::env::temp_dir().join(format!(
