@@ -167,7 +167,11 @@ impl App {
             selected_table: 0,
             result_scroll: 0,
             schema_scroll: 0,
-            status: format!("Connected to {} | {} tables", conn_url, table_count),
+            status: format!(
+                "Connected to {} | {} tables",
+                redact_url(&conn_url),
+                table_count
+            ),
             should_quit: false,
             cursor_pos: 0,
             query_history,
@@ -899,6 +903,24 @@ fn command_arg<'a>(input: &'a str, name: &str) -> Option<&'a str> {
     }
 }
 
+/// `url` with the password replaced by `***`. The userinfo ends at the last
+/// `@` before the path, so a password with a raw `@` or `:` is still hidden.
+fn redact_url(url: &str) -> String {
+    let Some(scheme_end) = url.find("://") else {
+        return url.to_string();
+    };
+    let rest = &url[scheme_end + 3..];
+    let authority = rest.find(['/', '?', '#']).map_or(rest, |i| &rest[..i]);
+    let Some(at) = authority.rfind('@') else {
+        return url.to_string();
+    };
+    let Some(colon) = authority[..at].find(':') else {
+        return url.to_string();
+    };
+    let start = scheme_end + 3;
+    format!("{}:***{}", &url[..start + colon], &url[start + at..])
+}
+
 /// The status line after a CSV export. It says so when the export holds
 /// shortened cells or a result cut at the size cap, so nobody takes it for
 /// the full data.
@@ -969,6 +991,36 @@ mod tests {
             ] {
                 assert!(!looks_like_sql(q, kind), "{q} ({kind:?})");
             }
+        }
+    }
+
+    #[test]
+    fn redact_url_hides_the_password() {
+        assert_eq!(
+            redact_url("postgres://user:secret@host:5432/db?sslmode=require"),
+            "postgres://user:***@host:5432/db?sslmode=require"
+        );
+        assert_eq!(
+            redact_url("mysql://root:pw@localhost/app"),
+            "mysql://root:***@localhost/app"
+        );
+        assert_eq!(
+            redact_url("postgres://user:p%40ss@host/db"),
+            "postgres://user:***@host/db"
+        );
+        assert_eq!(
+            redact_url("postgres://user:p@ss:w@host/db"),
+            "postgres://user:***@host/db"
+        );
+        for unchanged in [
+            "postgres://host:5432/db",
+            "postgres://user@host/db",
+            "postgres://host/db?email=a@b",
+            "sqlite:./x.db",
+            "sqlite::memory:",
+            "not a url",
+        ] {
+            assert_eq!(redact_url(unchanged), unchanged);
         }
     }
 
