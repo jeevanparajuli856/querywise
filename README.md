@@ -170,9 +170,11 @@ anthropic_api_key = "sk-ant-..."
 # Limits for every query (TUI and -e)
 # max_rows = 1000                # most rows one query returns; extra rows are cut client-side and the result says so. Missing or 0 = 1000
 # statement_timeout_secs = 30    # seconds QueryWise waits before it reports "query timed out". Missing or 0 = 30; max 2073600 (24 days)
+# max_cell_bytes = 65536         # most bytes of text one cell keeps; longer text is cut on a character boundary and ends in "… [truncated, N bytes in all]" (the marker is added on top of the cap). Missing or 0 = 65536 (64 KiB)
+# max_result_bytes = 16777216    # most bytes of text one result keeps; later rows are dropped and the result says so; column names and markers are not counted. Missing or 0 = 16777216 (16 MiB)
 ```
 
-The row cap streams rows and cuts the result client-side at the limit, so a huge result never fills memory; the database may still produce the rest. The timeout makes QueryWise stop waiting; it does not cancel the query on the database, which may still finish it (so a write may still be applied). In safe mode PostgreSQL also gets `SET LOCAL statement_timeout`, so the server stops the query too. After a timeout or a cut-short result on PostgreSQL/MySQL, the connection is closed rather than reused. MySQL relies on the client-side timeout only (`max_execution_time` covers SELECT only and is session-wide).
+The row cap streams rows and cuts the result client-side at the limit, so a huge result never fills memory; the byte caps do the same for wide cells and wide results (the first row is always kept, but its cells are cut once it reaches the result cap; binary values show as `<binary>`, never their bytes; neither key has an upper bound, so a very large value effectively turns that cap off; CSV export writes the shortened cells and its status line says so); the database may still produce the rest. The timeout makes QueryWise stop waiting; it does not cancel the query on the database, which may still finish it (so a write may still be applied). In safe mode PostgreSQL also gets `SET LOCAL statement_timeout`, so the server stops the query too. After a timeout or a cut-short result on PostgreSQL/MySQL, the connection is closed rather than reused. MySQL relies on the client-side timeout only (`max_execution_time` covers SELECT only and is session-wide).
 
 Environment variables: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OLLAMA_MODEL`.
 

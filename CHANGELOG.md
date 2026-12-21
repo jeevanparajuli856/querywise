@@ -11,6 +11,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Row cap (default 1000, `max_rows` in config.toml): rows are streamed and cut client-side at the cap; the TUI result line and `-e` output say when results were cut.
 - Statement timeout (default 30 s, `statement_timeout_secs`): QueryWise stops waiting after this long and reports "query timed out after N s". The database may still finish the query, so a write may still be applied. Timed-out queries are not sent to the AI auto-fix. In safe mode on PostgreSQL the server also stops the query (`statement_timeout`). Values above 24 days are capped.
 
+- Byte caps: one cell keeps at most 64 KiB of text (`max_cell_bytes`) and one result at most 16 MiB (`max_result_bytes`). Longer cells are cut on a character boundary and end in `… [truncated, N bytes in all]`; a result stops at the cap. `QueryResult` has `truncated_cells` and `bytes_truncated`, and the TUI result line and `-e` output say when a cap applied. The marker is added on top of the cell cap, column names are not counted, and neither key has an upper bound (a very large value effectively turns the cap off). The first row is bounded too: once it reaches the result cap, its remaining cells shrink to the marker. CSV export writes the shortened cells, and its status line says how many. Closes the gap where 1000 rows of 10 MB text were held in memory (#87).
+
 ### Fixed
 
 - SQLite safe mode: the database layer now holds without the SQL policy. While a safe-mode statement runs, SQLite refuses `ATTACH`, `DETACH` and `VACUUM INTO` (which writes a file even on a read-only database) and any `PRAGMA` that changes a setting, including switching `query_only` off. Plain pragma reads and schema introspection still work (#84).

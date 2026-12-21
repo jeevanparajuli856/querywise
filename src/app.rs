@@ -41,6 +41,10 @@ pub struct App {
     pub result_columns: Vec<String>,
     pub result_rows: Vec<Vec<String>>,
     pub result_info: String,
+    /// Cells of the last result shortened by `max_cell_bytes`.
+    pub result_truncated_cells: usize,
+    /// The last result was cut by `max_result_bytes`.
+    pub result_bytes_truncated: bool,
     pub chat_messages: Vec<ChatMessage>,
     pub selected_table: usize,
     pub result_scroll: usize,
@@ -61,6 +65,10 @@ impl App {
         db.set_limits(
             config.resolved_max_rows(),
             config.resolved_statement_timeout(),
+        );
+        db.set_byte_limits(
+            config.resolved_max_cell_bytes(),
+            config.resolved_max_result_bytes(),
         );
         let ai_agent = AiProvider::from_config(&ai_provider, &config)
             .ok()
@@ -110,6 +118,8 @@ impl App {
             result_columns: Vec::new(),
             result_rows: Vec::new(),
             result_info: String::new(),
+            result_truncated_cells: 0,
+            result_bytes_truncated: false,
             chat_messages,
             selected_table: 0,
             result_scroll: 0,
@@ -148,6 +158,9 @@ impl App {
                 "Results were cut at {} rows; raise max_rows in config.toml to see more.",
                 result.row_count
             );
+        }
+        if let Some(hint) = result.size_cap_hint() {
+            println!("{hint}");
         }
         Ok(())
     }
@@ -406,6 +419,8 @@ impl App {
                     role: "result".to_string(),
                     content: info.clone(),
                 });
+                self.result_truncated_cells = result.truncated_cells;
+                self.result_bytes_truncated = result.bytes_truncated;
                 self.result_columns = result.columns;
                 self.result_rows = result.rows;
                 self.result_info = info;
@@ -473,6 +488,8 @@ impl App {
                                         role: "result".to_string(),
                                         content: info.clone(),
                                     });
+                                    self.result_truncated_cells = result.truncated_cells;
+                                    self.result_bytes_truncated = result.bytes_truncated;
                                     self.result_columns = result.columns;
                                     self.result_rows = result.rows;
                                     self.result_info = info;
@@ -748,7 +765,12 @@ impl App {
         }
         wtr.flush()?;
 
-        self.status = format!("Exported {} rows to ~/{}", self.result_rows.len(), filename);
+        self.status = export_status(
+            self.result_rows.len(),
+            &filename,
+            self.result_truncated_cells,
+            self.result_bytes_truncated,
+        );
         self.chat_messages.push(ChatMessage {
             role: "info".to_string(),
             content: format!("Exported to {}", path.display()),
@@ -796,9 +818,45 @@ fn command_arg<'a>(input: &'a str, name: &str) -> Option<&'a str> {
     }
 }
 
+/// The status line after a CSV export. It says so when the export holds
+/// shortened cells or a result cut at the size cap, so nobody takes it for
+/// the full data.
+fn export_status(rows: usize, filename: &str, cut_cells: usize, bytes_cut: bool) -> String {
+    let mut s = format!("Exported {rows} rows to ~/{filename}");
+    if cut_cells > 0 {
+        s.push_str(&format!(
+            " ({cut_cells} {} shortened by max_cell_bytes; raise it to export full values)",
+            if cut_cells == 1 {
+                "cell was"
+            } else {
+                "cells were"
+            }
+        ));
+    }
+    if bytes_cut {
+        s.push_str(" (result was cut at max_result_bytes; raise it to export more rows)");
+    }
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_status_warns_about_cut_data() {
+        assert_eq!(
+            export_status(3, "a.csv", 0, false),
+            "Exported 3 rows to ~/a.csv"
+        );
+        let s = export_status(3, "a.csv", 2, false);
+        assert!(
+            s.contains("2 cells were shortened by max_cell_bytes"),
+            "{s}"
+        );
+        assert!(export_status(3, "a.csv", 1, false).contains("1 cell was shortened"));
+        assert!(export_status(3, "a.csv", 0, true).contains("max_result_bytes"));
+    }
 
     #[test]
     fn command_arg_matches_whole_command_only() {
