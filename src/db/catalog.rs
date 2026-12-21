@@ -103,25 +103,92 @@ pub async fn list_tables(db: &Database) -> Result<TableList> {
 /// Columns by (schema, table); SQLite has no schema, so `""`.
 type ColumnMap = HashMap<(String, String), Vec<ColumnInfo>>;
 
-/// Reads the schema: the table list, then every column in one more read.
-/// Two guarded reads in all, however many tables there are.
-pub async fn load_schema(db: &Database) -> Result<SchemaInfo> {
-    let list = list_tables(db).await?;
-    let cols = all_columns(db).await;
-    Ok(assemble(db.db_type.clone(), list, cols))
+type Key = (String, String);
+
+/// What the one-statement column read gave.
+#[derive(Debug, Default)]
+struct Columns {
+    map: ColumnMap,
+    /// The statement failed outright.
+    failed: bool,
+    /// The row cap cut the read short.
+    cut: bool,
+    /// The table whose rows were last when the read was cut; it may be missing
+    /// some of its columns.
+    partial: Option<Key>,
+    /// The first error message, if the statement failed.
+    error: Option<String>,
 }
 
-/// Returns the column map and whether the row cap cut it short.
-async fn all_columns(db: &Database) -> Result<(ColumnMap, bool)> {
+impl Columns {
+    fn complete(&self) -> bool {
+        !self.failed && !self.cut
+    }
+}
+
+/// Per-table fallback reads: the columns, or the error text.
+type Fallback = HashMap<Key, std::result::Result<Vec<ColumnInfo>, String>>;
+
+/// Reads the schema: the table list, then every column in one more read (the
+/// fast path). If that read fails or is cut short, the tables left without
+/// (all) their columns are read one by one, up to the catalog row cap.
+pub async fn load_schema(db: &Database) -> Result<SchemaInfo> {
+    load_schema_with(db, super::connection::CATALOG_MAX_ROWS).await
+}
+
+async fn load_schema_with(db: &Database, max_fallback_reads: usize) -> Result<SchemaInfo> {
+    let list = list_tables(db).await?;
+    let cols = all_columns(db).await;
+    let mut fallback = Fallback::new();
+    for (schema, name) in needing_fallback(&list, &cols)
+        .into_iter()
+        .take(max_fallback_reads)
+    {
+        let schema_arg = (!schema.is_empty()).then_some(schema.as_str());
+        let r = describe_table(db, schema_arg, &name)
+            .await
+            .map(|d| d.columns)
+            .map_err(|e| format!("{e:#}"));
+        fallback.insert((schema, name), r);
+    }
+    Ok(assemble(db.db_type.clone(), list, cols, fallback))
+}
+
+/// Tables that need a read of their own: those with no columns (or, at a cut,
+/// possibly only some) after an incomplete bulk read.
+fn needing_fallback(list: &TableList, cols: &Columns) -> Vec<Key> {
+    if cols.complete() {
+        return vec![];
+    }
+    list.tables
+        .iter()
+        .map(|e| (e.schema.clone().unwrap_or_default(), e.name.clone()))
+        .filter(|k| !cols.map.contains_key(k) || cols.partial.as_ref() == Some(k))
+        .collect()
+}
+
+async fn all_columns(db: &Database) -> Columns {
     let sql = match db.db_type.as_str() {
         "postgresql" => POSTGRES_ALL_COLUMNS,
         "mysql" => MYSQL_ALL_COLUMNS,
         "sqlite" => SQLITE_ALL_COLUMNS,
-        _ => return Ok((ColumnMap::new(), false)),
+        _ => return Columns::default(),
     };
     let sqlite = db.db_type == "sqlite";
-    let res = db.run_catalog(sql, &[]).await?;
-    let mut map = ColumnMap::new();
+    let res = match db.run_catalog(sql, &[]).await {
+        Ok(r) => r,
+        Err(e) => {
+            return Columns {
+                failed: true,
+                error: Some(format!("{e:#}")),
+                ..Columns::default()
+            }
+        }
+    };
+    let mut out = Columns {
+        cut: res.truncated || res.bytes_truncated,
+        ..Columns::default()
+    };
     for r in &res.rows {
         let (key, col) = if sqlite {
             (
@@ -144,45 +211,71 @@ async fn all_columns(db: &Database) -> Result<(ColumnMap, bool)> {
                 },
             )
         };
-        map.entry(key).or_default().push(col);
+        if out.cut {
+            out.partial = Some(key.clone());
+        }
+        out.map.entry(key).or_default().push(col);
     }
-    Ok((map, res.truncated || res.bytes_truncated))
+    out
 }
 
-/// Joins the table list and the columns. A table with no columns read is
-/// skipped when the read was complete (it was dropped, or hidden, between the
-/// two reads). If the column read failed or was cut short, tables are kept with
-/// whatever columns arrived (possibly none) and the problem is counted, so one
-/// bad table never stops the schema from loading.
-fn assemble(db_type: String, list: TableList, cols: Result<(ColumnMap, bool)>) -> SchemaInfo {
-    let (mut map, cols_cut, failed) = match cols {
-        Ok((m, cut)) => (m, cut, false),
-        Err(_) => (ColumnMap::new(), false, true),
-    };
+/// Joins the table list, the bulk columns and the per-table fallback reads.
+///
+/// - A table with a fallback read uses it; if that read failed the table is
+///   skipped and counted in `warnings`.
+/// - On a complete bulk read a listed table with no columns is kept as it is
+///   (no warning).
+/// - A table that got only some of its columns (last at a cut) is kept and
+///   counted.
+/// - A table that needed a fallback read but did not get one (fallback cap
+///   reached) ends the list: the rest is dropped and `truncated` is set.
+fn assemble(db_type: String, list: TableList, cols: Columns, mut fallback: Fallback) -> SchemaInfo {
+    let complete = cols.complete();
+    let mut first_error = cols.error.clone();
+    let mut map = cols.map;
     let mut warnings = 0;
+    let mut truncated = list.truncated;
     let mut tables = Vec::with_capacity(list.tables.len());
     for entry in list.tables {
         let key = (entry.schema.clone().unwrap_or_default(), entry.name.clone());
-        let columns = map.remove(&key);
-        if columns.is_none() {
-            warnings += 1;
-            if !failed && !cols_cut {
-                continue;
+        let columns = if let Some(r) = fallback.remove(&key) {
+            match r {
+                Ok(c) => c,
+                Err(e) => {
+                    warnings += 1;
+                    first_error.get_or_insert(e);
+                    continue;
+                }
             }
-        }
+        } else {
+            match map.remove(&key) {
+                Some(c) => {
+                    if cols.partial.as_ref() == Some(&key) {
+                        warnings += 1;
+                    }
+                    c
+                }
+                None if complete => vec![],
+                None => {
+                    truncated = true;
+                    break;
+                }
+            }
+        };
         tables.push(TableInfo {
             name: entry.name,
             schema: entry.schema,
             kind: entry.kind,
-            columns: columns.unwrap_or_default(),
+            columns,
             row_count: entry.estimated_rows,
         });
     }
     SchemaInfo {
         tables,
         db_type,
-        truncated: list.truncated || cols_cut,
+        truncated,
         warnings,
+        first_error,
     }
 }
 
@@ -251,8 +344,12 @@ LEFT JOIN (SELECT DISTINCT kcu.table_schema AS s, kcu.table_name AS t, kcu.colum
   WHERE tc.constraint_type = 'PRIMARY KEY' \
     AND tc.table_schema::text = ANY (current_schemas(false)::text[])) pk \
   ON pk.s = c.table_schema AND pk.t = c.table_name AND pk.c = c.column_name \
+JOIN information_schema.tables t \
+  ON t.table_schema = c.table_schema AND t.table_name = c.table_name \
 WHERE c.table_schema::text = ANY (current_schemas(false)::text[]) \
-ORDER BY c.table_schema::text, c.table_name::text, c.ordinal_position";
+  AND t.table_type IN ('BASE TABLE', 'VIEW') \
+ORDER BY array_position(current_schemas(false)::text[], c.table_schema::text), \
+  c.table_name::text, c.ordinal_position";
 
 const MYSQL_ALL_COLUMNS: &str = "\
 SELECT CAST(table_schema AS CHAR), CAST(table_name AS CHAR), CAST(column_name AS CHAR), \
@@ -566,45 +663,171 @@ mod tests {
         }
     }
 
+    fn complete(m: ColumnMap) -> Columns {
+        Columns {
+            map: m,
+            ..Columns::default()
+        }
+    }
+
+    fn cut(m: ColumnMap, partial: Option<(&str, &str)>) -> Columns {
+        Columns {
+            map: m,
+            cut: true,
+            partial: partial.map(|(s, n)| (s.to_string(), n.to_string())),
+            ..Columns::default()
+        }
+    }
+
+    fn key(s: &str, n: &str) -> Key {
+        (s.to_string(), n.to_string())
+    }
+
     #[test]
-    fn table_dropped_between_list_and_columns_is_skipped() {
+    fn listed_table_without_columns_on_a_complete_read_is_kept_quietly() {
         let mut m = ColumnMap::new();
-        m.insert(("public".into(), "kept".into()), vec![col("id")]);
+        m.insert(key("public", "kept"), vec![col("id")]);
         let s = assemble(
             "postgresql".into(),
             list(vec![
                 entry(Some("public"), "kept"),
-                entry(Some("public"), "gone"),
+                entry(Some("public"), "empty"),
             ]),
-            Ok((m, false)),
+            complete(m),
+            Fallback::new(),
+        );
+        assert_eq!(s.tables.len(), 2);
+        assert!(s.tables[1].columns.is_empty());
+        assert_eq!(s.warnings, 0);
+        assert!(!s.truncated);
+        assert_eq!(s.notice(), None);
+    }
+
+    #[test]
+    fn failed_bulk_read_uses_per_table_reads_and_skips_failures() {
+        let mut fb = Fallback::new();
+        fb.insert(key("public", "a"), Ok(vec![col("id")]));
+        fb.insert(key("public", "b"), Err("no such table: public.b".into()));
+        let cols = Columns {
+            failed: true,
+            error: Some("boom".into()),
+            ..Columns::default()
+        };
+        let l = list(vec![entry(Some("public"), "a"), entry(Some("public"), "b")]);
+        assert_eq!(needing_fallback(&l, &cols).len(), 2);
+        let s = assemble("postgresql".into(), l, cols, fb);
+        assert_eq!(s.tables.len(), 1);
+        assert_eq!(s.tables[0].columns.len(), 1);
+        assert_eq!(s.warnings, 1);
+        assert!(!s.truncated);
+        assert_eq!(s.first_error.as_deref(), Some("boom"));
+        assert!(s.notice().unwrap().contains("boom"));
+    }
+
+    #[test]
+    fn column_cut_marks_the_partial_table_and_reads_the_rest_one_by_one() {
+        let mut m = ColumnMap::new();
+        m.insert(key("d", "a"), vec![col("x")]);
+        m.insert(key("d", "b"), vec![col("y")]); // only some of b's columns
+        let cols = cut(m, Some(("d", "b")));
+        let l = list(vec![
+            entry(Some("d"), "a"),
+            entry(Some("d"), "b"),
+            entry(Some("d"), "c"),
+        ]);
+        // a is whole; b is partial; c has nothing.
+        assert_eq!(
+            needing_fallback(&l, &cols),
+            vec![key("d", "b"), key("d", "c")]
+        );
+        let mut fb = Fallback::new();
+        fb.insert(key("d", "b"), Ok(vec![col("y"), col("z")]));
+        fb.insert(key("d", "c"), Ok(vec![col("w")]));
+        let s = assemble("mysql".into(), l.clone(), cols, fb);
+        assert_eq!(s.tables.len(), 3);
+        assert_eq!(s.tables[1].columns.len(), 2);
+        assert_eq!(s.warnings, 0);
+        assert!(!s.truncated, "a cut column read is not a cut table list");
+    }
+
+    #[test]
+    fn partial_table_that_gets_no_fallback_is_kept_and_counted() {
+        let mut m = ColumnMap::new();
+        m.insert(key("d", "a"), vec![col("x")]);
+        let s = assemble(
+            "mysql".into(),
+            list(vec![entry(Some("d"), "a")]),
+            cut(m, Some(("d", "a"))),
+            Fallback::new(),
         );
         assert_eq!(s.tables.len(), 1);
-        assert_eq!(s.tables[0].name, "kept");
         assert_eq!(s.warnings, 1);
         assert!(!s.truncated);
     }
 
     #[test]
-    fn failed_column_read_keeps_tables_without_columns() {
-        let s = assemble(
-            "postgresql".into(),
-            list(vec![entry(Some("public"), "a"), entry(Some("public"), "b")]),
-            Err(anyhow!("permission denied")),
-        );
+    fn fallback_cap_stops_the_list_and_marks_truncated() {
+        let l = list(vec![
+            entry(Some("d"), "a"),
+            entry(Some("d"), "b"),
+            entry(Some("d"), "c"),
+        ]);
+        let cols = Columns {
+            failed: true,
+            ..Columns::default()
+        };
+        let mut fb = Fallback::new();
+        fb.insert(key("d", "a"), Ok(vec![col("x")]));
+        let s = assemble("mysql".into(), l, cols, fb);
+        assert_eq!(s.tables.len(), 1);
+        assert!(s.truncated);
+    }
+
+    #[tokio::test]
+    async fn fallback_reads_are_bounded() {
+        let db = mem().await;
+        for i in 0..4 {
+            db.execute_query(&format!("CREATE TABLE t{i} (a INTEGER)"))
+                .await
+                .unwrap();
+        }
+        // Make the bulk read fail, then allow only two fallback reads.
+        db.execute_query("CREATE TABLE base (a INTEGER)")
+            .await
+            .unwrap();
+        db.execute_query("CREATE VIEW zbroken AS SELECT a FROM base")
+            .await
+            .unwrap();
+        db.execute_query("DROP TABLE base").await.unwrap();
+        let s = load_schema_with(&db, 2).await.unwrap();
         assert_eq!(s.tables.len(), 2);
-        assert!(s.tables.iter().all(|t| t.columns.is_empty()));
-        assert_eq!(s.warnings, 2);
+        assert!(s.truncated);
+    }
+
+    #[tokio::test]
+    async fn one_broken_view_does_not_empty_the_sqlite_schema() {
+        let db = mem().await;
+        for sql in [
+            "CREATE TABLE good (id INTEGER PRIMARY KEY, n TEXT)",
+            "CREATE TABLE gone (x INTEGER)",
+            "CREATE VIEW broken AS SELECT x FROM gone",
+            "DROP TABLE gone",
+        ] {
+            db.execute_query(sql).await.unwrap();
+        }
+        let s = db.introspect().await.unwrap();
+        let names: Vec<_> = s.tables.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["good"]);
+        assert_eq!(s.tables[0].columns.len(), 2);
+        assert_eq!(s.warnings, 1);
+        assert!(!s.truncated);
+        assert!(s.first_error.is_some());
     }
 
     #[test]
-    fn cut_short_column_read_marks_truncated_and_keeps_tables() {
-        let s = assemble(
-            "mysql".into(),
-            list(vec![entry(Some("d"), "a")]),
-            Ok((ColumnMap::new(), true)),
-        );
-        assert_eq!(s.tables.len(), 1);
-        assert!(s.truncated);
+    fn all_columns_sql_matches_the_list() {
+        assert!(POSTGRES_ALL_COLUMNS.contains("array_position(current_schemas(false)::text[]"));
+        assert!(POSTGRES_ALL_COLUMNS.contains("t.table_type IN ('BASE TABLE', 'VIEW')"));
     }
 
     #[tokio::test]

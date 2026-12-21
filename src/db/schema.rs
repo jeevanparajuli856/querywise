@@ -4,14 +4,32 @@ use serde::Serialize;
 pub struct SchemaInfo {
     pub tables: Vec<TableInfo>,
     pub db_type: String,
-    /// True when the schema read hit its (very high) row cap: the list is
-    /// incomplete.
+    /// True when the table list is incomplete: the catalog row cap cut the
+    /// list, or cut the per-table fallback reads short.
     #[serde(default)]
     pub truncated: bool,
-    /// How many tables could not be read in full (columns missing or table
-    /// skipped), so the list may be incomplete or have empty tables.
+    /// How many tables could not be read in full: columns missing or partial,
+    /// or the table skipped because its own read failed.
     #[serde(default)]
     pub warnings: usize,
+    /// The first error message behind `warnings`, for the notice.
+    #[serde(default)]
+    pub first_error: Option<String>,
+}
+
+/// `s` as it can appear in SQL: bare when it is a plain lowercase identifier,
+/// else double-quoted with embedded quotes doubled.
+fn ident(s: &str) -> String {
+    let mut chars = s.chars();
+    let plain = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+    if plain {
+        s.to_string()
+    } else {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -47,32 +65,51 @@ impl SchemaInfo {
     /// `search_path` order) or the same name exists in more than one schema.
     pub fn display_name(&self, table: &TableInfo) -> String {
         let Some(schema) = &table.schema else {
-            return table.name.clone();
+            return ident(&table.name);
         };
         let first = self.tables.first().and_then(|t| t.schema.as_ref());
         let dup = self.tables.iter().filter(|t| t.name == table.name).count() > 1;
         if dup || first != Some(schema) {
-            format!("{schema}.{}", table.name)
+            format!("{}.{}", ident(schema), ident(&table.name))
         } else {
-            table.name.clone()
+            ident(&table.name)
         }
     }
 
-    /// A line for the schema panel when the list is incomplete.
+    /// A line for the schema panel when the list or its columns are incomplete.
     pub fn notice(&self) -> Option<String> {
-        match (self.truncated, self.warnings) {
-            (false, 0) => None,
-            (true, _) => Some("List incomplete (row cap reached)".to_string()),
-            (false, n) => Some(format!("{n} table(s) not fully read")),
+        let mut parts = vec![];
+        if self.truncated {
+            parts.push("Table list incomplete (catalog row cap reached)".to_string());
         }
+        if self.warnings > 0 {
+            let mut m = format!(
+                "{} table(s) have incomplete or missing columns",
+                self.warnings
+            );
+            if let Some(e) = &self.first_error {
+                m.push_str(&format!(" ({e})"));
+            }
+            parts.push(m);
+        }
+        (!parts.is_empty()).then(|| parts.join("; "))
     }
 
     pub fn to_ddl(&self) -> String {
         let mut ddl = String::new();
         if self.truncated {
             ddl.push_str(
-                "-- NOTE: the table list is incomplete (the schema read hit its row cap)\n\n",
+                "-- NOTE: the table list is incomplete (the catalog row cap was reached)\n",
             );
+        }
+        if self.warnings > 0 {
+            ddl.push_str(&format!(
+                "-- NOTE: {} table(s) have incomplete or missing columns\n",
+                self.warnings
+            ));
+        }
+        if !ddl.is_empty() {
+            ddl.push('\n');
         }
         for table in &self.tables {
             let name = self.display_name(table);
@@ -126,6 +163,7 @@ mod tests {
             db_type: "postgresql".into(),
             truncated,
             warnings: 0,
+            first_error: None,
         }
     }
 
@@ -162,9 +200,22 @@ mod tests {
         let mut s = info(vec![], false);
         assert_eq!(s.notice(), None);
         s.warnings = 2;
-        assert!(s.notice().unwrap().contains("2 table"));
+        assert_eq!(
+            s.notice().unwrap(),
+            "2 table(s) have incomplete or missing columns"
+        );
         s.truncated = true;
-        assert!(s.notice().unwrap().contains("incomplete"));
+        let n = s.notice().unwrap();
+        assert!(
+            n.contains("Table list incomplete (catalog row cap reached)"),
+            "{n}"
+        );
+        assert!(
+            n.contains("2 table(s) have incomplete or missing columns"),
+            "{n}"
+        );
+        s.first_error = Some("no such table: main.t".into());
+        assert!(s.notice().unwrap().contains("no such table: main.t"));
     }
 
     #[test]
@@ -174,5 +225,29 @@ mod tests {
         assert!(ddl.contains("-- View (read only): v"), "{ddl}");
         assert!(ddl.contains("incomplete"), "{ddl}");
         assert!(!info(vec![], false).to_ddl().contains("incomplete"));
+        let mut s = info(vec![t(None, "v", TableKind::View)], false);
+        s.warnings = 3;
+        assert!(
+            s.to_ddl()
+                .contains("-- NOTE: 3 table(s) have incomplete or missing columns"),
+            "{}",
+            s.to_ddl()
+        );
+    }
+
+    #[test]
+    fn odd_names_are_quoted() {
+        let s = info(
+            vec![
+                t(Some("public"), "a", TableKind::Table),
+                t(Some("Foo"), "bar", TableKind::Table),
+                t(Some("Foo"), "we\"ird", TableKind::Table),
+            ],
+            false,
+        );
+        assert_eq!(s.display_name(&s.tables[1]), "\"Foo\".bar");
+        assert_eq!(s.display_name(&s.tables[2]), "\"Foo\".\"we\"\"ird\"");
+        let s = info(vec![t(None, "My Table", TableKind::Table)], false);
+        assert_eq!(s.display_name(&s.tables[0]), "\"My Table\"");
     }
 }
