@@ -792,7 +792,8 @@ struct Collected {
     rows: Vec<Vec<String>>,
     /// The row cap stopped the read: more rows existed.
     rows_cut: bool,
-    /// The result byte cap stopped the read: more rows existed.
+    /// The result byte cap stopped the read (more rows existed) or shortened
+    /// cells of the first row.
     bytes_cut: bool,
     /// Cells shortened by the cell byte cap, in the rows that were kept.
     truncated_cells: usize,
@@ -847,11 +848,15 @@ where
                 limits.max_cell_bytes
             };
             let (text, cut) = row.cell_text(i, cell_cap);
-            if cut && cell_cap < limits.max_cell_bytes {
+            // A cut by the reduced first-row cap is the result cap's doing:
+            // count it there, not as a cell-cap cut, so the hint names the
+            // limit that actually applied.
+            let by_result_cap = cut && cell_cap < limits.max_cell_bytes;
+            if by_result_cap {
                 out.bytes_cut = true;
             }
             row_bytes = row_bytes.saturating_add(text.len());
-            cut_cells += usize::from(cut);
+            cut_cells += usize::from(cut && !by_result_cap);
             cells.push(text);
         }
         if !out.rows.is_empty() && bytes.saturating_add(row_bytes) > limits.max_result_bytes {
@@ -891,8 +896,8 @@ pub struct QueryResult {
     pub execution_time_ms: u64,
     /// True when the row cap stopped the query early: more rows existed.
     pub truncated: bool,
-    /// True when the result byte cap stopped the query early: more rows
-    /// existed.
+    /// True when the result byte cap applied: it stopped the query early
+    /// (more rows existed) or shortened cells of the first row.
     pub bytes_truncated: bool,
     /// How many cells were shortened by the cell byte cap. Each one ends in a
     /// `… [truncated, N bytes in all]` marker.
@@ -1186,6 +1191,8 @@ mod tests {
         let total: usize = r.rows[0].iter().map(|c| c.len()).sum();
         assert!(total <= 1024 * 1024 + 200 * 64, "total {total}");
         assert!(r.bytes_truncated);
+        // Every cut here came from the result cap, not the 64 KiB cell cap.
+        assert_eq!(r.truncated_cells, 0);
     }
 
     #[tokio::test]
