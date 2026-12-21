@@ -13,6 +13,13 @@ use std::time::Duration;
 pub const DEFAULT_MAX_ROWS: usize = 1000;
 /// Default time QueryWise waits for one query before it gives up.
 pub const DEFAULT_STATEMENT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default cap on the text of one cell: 64 KiB. Longer text is cut and marked.
+/// Enough for a long description or a JSON document, far below what would
+/// flood a terminal or an agent's context.
+pub const DEFAULT_MAX_CELL_BYTES: usize = 64 * 1024;
+/// Default cap on the text of one whole result: 16 MiB. Rows after it are not
+/// kept. With the default 1000 rows this is about 16 KiB a row on average.
+pub const DEFAULT_MAX_RESULT_BYTES: usize = 16 * 1024 * 1024;
 
 /// Errors callers may want to tell apart from a plain database error.
 /// They travel inside `anyhow::Error`; use `downcast_ref::<QueryError>()`.
@@ -105,11 +112,35 @@ enum Pool {
 
 /// Turns one cell of a result row into the text QueryWise shows.
 trait CellText: Row {
-    fn cell_text(&self, i: usize) -> String;
+    /// The whole text of cell `i`, before any size cap.
+    fn full_cell_text(&self, i: usize) -> String;
+
+    /// Cell `i` as text, cut to at most `max_bytes` bytes of content (on a
+    /// UTF-8 character boundary) plus a visible marker. The flag says whether
+    /// it was cut. Binary values are shown as `<binary>`, never their bytes.
+    fn cell_text(&self, i: usize, max_bytes: usize) -> (String, bool) {
+        cap_cell(self.full_cell_text(i), max_bytes)
+    }
+}
+
+/// Cuts `text` to at most `max_bytes` bytes without splitting a character and
+/// appends a marker that names the full size.
+fn cap_cell(mut text: String, max_bytes: usize) -> (String, bool) {
+    if text.len() <= max_bytes {
+        return (text, false);
+    }
+    let total = text.len();
+    let mut cut = max_bytes;
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    text.truncate(cut);
+    text.push_str(&format!("… [truncated, {total} bytes in all]"));
+    (text, true)
 }
 
 impl CellText for AnyRow {
-    fn cell_text(&self, i: usize) -> String {
+    fn full_cell_text(&self, i: usize) -> String {
         self.try_get_raw(i)
             .ok()
             .and_then(|v| {
@@ -133,7 +164,7 @@ impl CellText for SqliteRow {
     /// Reads the value by its storage class, not by the declared column type,
     /// so a DATE column holding '2026-01-01' shows `2026-01-01` and a BOOLEAN
     /// holding 1 shows `1`.
-    fn cell_text(&self, i: usize) -> String {
+    fn full_cell_text(&self, i: usize) -> String {
         let Ok(raw) = self.try_get_raw(i) else {
             return "NULL".to_string();
         };
@@ -269,6 +300,8 @@ pub struct Database {
     in_memory: bool,
     max_rows: AtomicUsize,
     timeout_ms: AtomicU64,
+    max_cell_bytes: AtomicUsize,
+    max_result_bytes: AtomicUsize,
 }
 
 impl Database {
@@ -316,6 +349,8 @@ impl Database {
             in_memory,
             max_rows: AtomicUsize::new(DEFAULT_MAX_ROWS),
             timeout_ms: AtomicU64::new(millis_saturating(DEFAULT_STATEMENT_TIMEOUT)),
+            max_cell_bytes: AtomicUsize::new(DEFAULT_MAX_CELL_BYTES),
+            max_result_bytes: AtomicUsize::new(DEFAULT_MAX_RESULT_BYTES),
         })
     }
 
@@ -326,6 +361,17 @@ impl Database {
         self.max_rows.store(max_rows.max(1), Ordering::SeqCst);
         self.timeout_ms
             .store(millis_saturating(timeout).max(1), Ordering::SeqCst);
+    }
+
+    /// Sets the byte caps used by `execute_query`: the most text one cell
+    /// keeps and the most text one result keeps. Zero is raised to 1 byte, so
+    /// a query can never run without a limit; callers map "unset" to the
+    /// defaults.
+    pub fn set_byte_limits(&self, max_cell_bytes: usize, max_result_bytes: usize) {
+        self.max_cell_bytes
+            .store(max_cell_bytes.max(1), Ordering::SeqCst);
+        self.max_result_bytes
+            .store(max_result_bytes.max(1), Ordering::SeqCst);
     }
 
     fn timeout(&self) -> Duration {
@@ -383,7 +429,11 @@ impl Database {
         for<'q> <DB as sqlx::Database>::Arguments<'q>: IntoArguments<'q, DB>,
     {
         let start = std::time::Instant::now();
-        let max_rows = self.max_rows.load(Ordering::SeqCst);
+        let limits = Limits {
+            max_rows: self.max_rows.load(Ordering::SeqCst),
+            max_cell_bytes: self.max_cell_bytes.load(Ordering::SeqCst),
+            max_result_bytes: self.max_result_bytes.load(Ordering::SeqCst),
+        };
         let timeout = self.timeout();
         // Acquire outside the timeout: the pool has its own acquire timeout,
         // and waiting for a busy pool must not be reported as a slow query.
@@ -396,10 +446,10 @@ impl Database {
         // stays armed, so the connection is closed instead of pooled.
         let fetched = tokio::time::timeout(
             timeout,
-            self.run_on::<DB>(guard.conn(), sql, read_only, max_rows, timeout),
+            self.run_on::<DB>(guard.conn(), sql, read_only, limits, timeout),
         )
         .await;
-        let (rows, truncated) = match fetched {
+        let collected = match fetched {
             Ok((result, clean)) => {
                 if clean {
                     guard.disarm();
@@ -424,27 +474,14 @@ impl Database {
         };
         let duration = start.elapsed();
 
-        let columns: Vec<String> = if !rows.is_empty() {
-            rows[0]
-                .columns()
-                .iter()
-                .map(|c| c.name().to_string())
-                .collect()
-        } else {
-            vec![]
-        };
-
-        let data: Vec<Vec<String>> = rows
-            .iter()
-            .map(|row| (0..columns.len()).map(|i| row.cell_text(i)).collect())
-            .collect();
-
         Ok(QueryResult {
-            columns,
-            rows: data,
-            row_count: rows.len(),
+            columns: collected.columns,
+            row_count: collected.rows.len(),
+            rows: collected.rows,
             execution_time_ms: duration.as_millis() as u64,
-            truncated,
+            truncated: collected.rows_cut,
+            bytes_truncated: collected.bytes_cut,
+            truncated_cells: collected.truncated_cells,
         })
     }
 
@@ -460,11 +497,12 @@ impl Database {
         conn: &mut DB::Connection,
         sql: &str,
         read_only: bool,
-        max_rows: usize,
+        limits: Limits,
         timeout: Duration,
-    ) -> (Result<(Vec<DB::Row>, bool)>, bool)
+    ) -> (Result<Collected>, bool)
     where
         DB: sqlx::Database,
+        DB::Row: CellText,
         for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,
         for<'q> <DB as sqlx::Database>::Arguments<'q>: IntoArguments<'q, DB>,
     {
@@ -488,10 +526,10 @@ impl Database {
                     return (Err(e.into()), false);
                 }
             }
-            let result = collect_capped(sqlx::query::<DB>(sql).fetch(&mut *conn), max_rows).await;
+            let result = collect_capped(sqlx::query::<DB>(sql).fetch(&mut *conn), limits).await;
             // Same reasoning as below: a cut-short stream on Postgres/MySQL
             // leaves the rest of the result in flight, so close the connection.
-            let clean = is_sqlite || !matches!(result, Ok((_, true)));
+            let clean = is_sqlite || !result.as_ref().is_ok_and(Collected::cut_short);
             return (result, clean);
         }
         let (begin, end) = match self.db_type.as_str() {
@@ -535,7 +573,7 @@ impl Database {
         }
         // The stream is dropped inside `collect_capped`, before the reset below
         // runs on the same connection.
-        let result = collect_capped(sqlx::query::<DB>(sql).fetch(&mut *conn), max_rows).await;
+        let result = collect_capped(sqlx::query::<DB>(sql).fetch(&mut *conn), limits).await;
         if is_sqlite
             && set_sqlite_authorizer(&mut *conn, false, is_sqlite)
                 .await
@@ -547,7 +585,7 @@ impl Database {
         // stopped reading, so after a cut-short run the connection is not
         // safe to reset or reuse: leave it unclean and the guard closes it.
         // SQLite finalizes the statement when the stream is dropped.
-        if !is_sqlite && matches!(result, Ok((_, true))) {
+        if !is_sqlite && result.as_ref().is_ok_and(Collected::cut_short) {
             return (result, false);
         }
         let clean = sqlx::raw_sql(end).execute(&mut *conn).await.is_ok();
@@ -737,21 +775,79 @@ impl Database {
     }
 }
 
-/// Reads rows from `stream` until it ends or one more than `max_rows` has
-/// arrived (that extra row only proves there was more). The stream is dropped
-/// on return, which releases the connection it borrows.
-async fn collect_capped<R, S>(mut stream: S, max_rows: usize) -> Result<(Vec<R>, bool)>
+/// The three caps one query runs under.
+#[derive(Clone, Copy)]
+struct Limits {
+    max_rows: usize,
+    max_cell_bytes: usize,
+    max_result_bytes: usize,
+}
+
+/// What `collect_capped` kept, already as display text.
+struct Collected {
+    columns: Vec<String>,
+    rows: Vec<Vec<String>>,
+    /// The row cap stopped the read: more rows existed.
+    rows_cut: bool,
+    /// The result byte cap stopped the read: more rows existed.
+    bytes_cut: bool,
+    /// Cells shortened by the cell byte cap, in the rows that were kept.
+    truncated_cells: usize,
+}
+
+impl Collected {
+    /// True when the stream was dropped before it ended.
+    fn cut_short(&self) -> bool {
+        self.rows_cut || self.bytes_cut
+    }
+}
+
+/// Reads rows from `stream` until it ends, one more than `max_rows` has
+/// arrived, or the next row would take the text past `max_result_bytes` (that
+/// extra row only proves there was more). Each row becomes display text at
+/// once, with every cell capped at `max_cell_bytes`, so the raw row is freed
+/// and kept text stays under the caps. The first row is always kept, so a
+/// result is never empty just because its first row is wide. The stream is
+/// dropped on return, which releases the connection it borrows.
+async fn collect_capped<R, S>(mut stream: S, limits: Limits) -> Result<Collected>
 where
+    R: CellText,
     S: futures_util::Stream<Item = Result<R, sqlx::Error>> + Unpin,
 {
-    let mut rows = Vec::new();
+    let mut out = Collected {
+        columns: Vec::new(),
+        rows: Vec::new(),
+        rows_cut: false,
+        bytes_cut: false,
+        truncated_cells: 0,
+    };
+    let mut bytes = 0usize;
     while let Some(row) = stream.try_next().await? {
-        if rows.len() == max_rows {
-            return Ok((rows, true));
+        if out.rows.len() == limits.max_rows {
+            out.rows_cut = true;
+            break;
         }
-        rows.push(row);
+        if out.columns.is_empty() {
+            out.columns = row.columns().iter().map(|c| c.name().to_string()).collect();
+        }
+        let mut cells = Vec::with_capacity(out.columns.len());
+        let mut cut_cells = 0;
+        let mut row_bytes = 0usize;
+        for i in 0..out.columns.len() {
+            let (text, cut) = row.cell_text(i, limits.max_cell_bytes);
+            row_bytes = row_bytes.saturating_add(text.len());
+            cut_cells += usize::from(cut);
+            cells.push(text);
+        }
+        if !out.rows.is_empty() && bytes.saturating_add(row_bytes) > limits.max_result_bytes {
+            out.bytes_cut = true;
+            break;
+        }
+        bytes = bytes.saturating_add(row_bytes);
+        out.truncated_cells += cut_cells;
+        out.rows.push(cells);
     }
-    Ok((rows, false))
+    Ok(out)
 }
 
 /// Milliseconds in `d`, saturating at `u64::MAX` instead of truncating.
@@ -780,15 +876,59 @@ pub struct QueryResult {
     pub execution_time_ms: u64,
     /// True when the row cap stopped the query early: more rows existed.
     pub truncated: bool,
+    /// True when the result byte cap stopped the query early: more rows
+    /// existed.
+    pub bytes_truncated: bool,
+    /// How many cells were shortened by the cell byte cap. Each one ends in a
+    /// `… [truncated, N bytes in all]` marker.
+    pub truncated_cells: usize,
 }
 
 impl QueryResult {
-    /// "12 rows", or "1000 rows (cut at the row limit)" when truncated.
+    /// "12 rows", or "1000 rows (cut at the row limit)" when truncated. The
+    /// result byte cap and shortened cells are named too.
     pub fn rows_label(&self) -> String {
+        let mut notes = Vec::new();
         if self.truncated {
-            format!("{} rows (cut at the row limit)", self.row_count)
-        } else {
+            notes.push("cut at the row limit".to_string());
+        }
+        if self.bytes_truncated {
+            notes.push("cut at the result size limit".to_string());
+        }
+        if self.truncated_cells > 0 {
+            notes.push(format!(
+                "{} {} shortened at the cell size limit",
+                self.truncated_cells,
+                if self.truncated_cells == 1 {
+                    "cell"
+                } else {
+                    "cells"
+                }
+            ));
+        }
+        if notes.is_empty() {
             format!("{} rows", self.row_count)
+        } else {
+            format!("{} rows ({})", self.row_count, notes.join("; "))
+        }
+    }
+
+    /// The hint for the user when a size cap changed the result, or `None`.
+    pub fn size_cap_hint(&self) -> Option<String> {
+        let mut keys = Vec::new();
+        if self.bytes_truncated {
+            keys.push("max_result_bytes");
+        }
+        if self.truncated_cells > 0 {
+            keys.push("max_cell_bytes");
+        }
+        if keys.is_empty() {
+            None
+        } else {
+            Some(format!(
+                "Results were shortened by size caps; raise {} in config.toml to see more.",
+                keys.join(" or ")
+            ))
         }
     }
 }
@@ -992,6 +1132,135 @@ mod tests {
             .unwrap();
         assert_eq!(r.row_count, 1000);
         assert!(r.truncated);
+    }
+
+    #[test]
+    fn cap_cell_cuts_on_a_char_boundary_and_marks_it() {
+        // "あ" is 3 bytes: a cap of 4 must fall back to 3, never split it.
+        let (t, cut) = cap_cell("ああああ".to_string(), 4);
+        assert!(cut);
+        assert_eq!(t, "あ… [truncated, 12 bytes in all]");
+        // Cap inside the first character leaves only the marker.
+        let (t, cut) = cap_cell("あ".to_string(), 2);
+        assert!(cut);
+        assert!(t.starts_with("… [truncated"), "{t}");
+        // At the cap is not cut.
+        assert_eq!(cap_cell("あい".to_string(), 6), ("あい".to_string(), false));
+    }
+
+    #[tokio::test]
+    async fn large_cell_is_cut_on_a_multibyte_boundary() {
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        db.set_byte_limits(10, 1_000_000);
+        let r = db
+            .execute_query("SELECT 'ああああああ' AS a, 'short' AS b")
+            .await
+            .unwrap();
+        // 10 bytes falls inside the fourth "あ"; three whole ones are kept.
+        assert_eq!(r.rows[0][0], "あああ… [truncated, 18 bytes in all]");
+        assert_eq!(r.rows[0][1], "short");
+        assert_eq!(r.truncated_cells, 1);
+        assert!(!r.truncated && !r.bytes_truncated);
+        assert_eq!(
+            r.rows_label(),
+            "1 rows (1 cell shortened at the cell size limit)"
+        );
+    }
+
+    #[tokio::test]
+    async fn result_stops_at_the_byte_cap_and_reports_it() {
+        for read_only in [false, true] {
+            let db = db_with_rows("sqlite::memory:", 10).await;
+            db.set_read_only(read_only);
+            // Each row of `SELECT name` is 2 or 3 bytes ('r0'..'r9' = 2).
+            // Cap 7: three rows (6 bytes) fit, a fourth would make 8.
+            db.set_byte_limits(1000, 7);
+            let r = db
+                .execute_query("SELECT name FROM t ORDER BY id")
+                .await
+                .unwrap();
+            assert_eq!(r.row_count, 3, "read_only={read_only}");
+            assert!(r.bytes_truncated, "read_only={read_only}");
+            assert!(!r.truncated);
+            assert!(r.rows_label().contains("cut at the result size limit"));
+            assert!(r.size_cap_hint().unwrap().contains("max_result_bytes"));
+            // Exactly at the cap is not cut.
+            db.set_byte_limits(1000, 20);
+            let r = db
+                .execute_query("SELECT name FROM t ORDER BY id")
+                .await
+                .unwrap();
+            assert_eq!(r.row_count, 10);
+            assert!(!r.bytes_truncated);
+            // Writes still work afterwards.
+            db.set_read_only(false);
+            db.execute_query("INSERT INTO t (name) VALUES ('x')")
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_wide_first_row_is_still_returned() {
+        let db = db_with_rows("sqlite::memory:", 3).await;
+        db.set_byte_limits(1000, 1);
+        let r = db
+            .execute_query("SELECT name FROM t ORDER BY id")
+            .await
+            .unwrap();
+        assert_eq!(r.row_count, 1);
+        assert!(r.bytes_truncated);
+    }
+
+    #[tokio::test]
+    async fn byte_cap_defaults_apply_without_config() {
+        assert_eq!(DEFAULT_MAX_CELL_BYTES, 64 * 1024);
+        assert_eq!(DEFAULT_MAX_RESULT_BYTES, 16 * 1024 * 1024);
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        // 200000 characters: over the 64 KiB cell cap.
+        let r = db
+            .execute_query("SELECT hex(zeroblob(100000)) AS big")
+            .await
+            .unwrap();
+        assert_eq!(r.truncated_cells, 1);
+        assert!(r.rows[0][0].len() > DEFAULT_MAX_CELL_BYTES);
+        assert!(r.rows[0][0].len() < DEFAULT_MAX_CELL_BYTES + 100);
+        assert!(r.rows[0][0].ends_with("[truncated, 200000 bytes in all]"));
+        // 300 rows of 60000 bytes: 279 fit in 16 MiB.
+        let r = db
+            .execute_query(
+                "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 300) \
+                 SELECT hex(zeroblob(30000)) FROM c",
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.row_count, 279);
+        assert!(r.bytes_truncated);
+        assert_eq!(r.truncated_cells, 0);
+    }
+
+    #[tokio::test]
+    async fn binary_cells_are_shown_as_a_marker_not_their_bytes() {
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        let r = db
+            .execute_query("SELECT zeroblob(1000000) AS b")
+            .await
+            .unwrap();
+        assert_eq!(r.rows[0][0], "<binary>");
+        assert_eq!(r.truncated_cells, 0);
+    }
+
+    #[test]
+    fn set_byte_limits_floors_at_one() {
+        let db = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(Database::connect("sqlite::memory:"))
+            .unwrap();
+        db.set_byte_limits(0, 0);
+        assert_eq!(db.max_cell_bytes.load(Ordering::SeqCst), 1);
+        assert_eq!(db.max_result_bytes.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

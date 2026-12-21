@@ -62,6 +62,10 @@ impl App {
             config.resolved_max_rows(),
             config.resolved_statement_timeout(),
         );
+        db.set_byte_limits(
+            config.resolved_max_cell_bytes(),
+            config.resolved_max_result_bytes(),
+        );
         let ai_agent = AiProvider::from_config(&ai_provider, &config)
             .ok()
             .map(AiAgent::new);
@@ -148,6 +152,9 @@ impl App {
                 "Results were cut at {} rows; raise max_rows in config.toml to see more.",
                 result.row_count
             );
+        }
+        if let Some(hint) = result.size_cap_hint() {
+            println!("{hint}");
         }
         Ok(())
     }

@@ -14,6 +14,10 @@ pub struct AppConfig {
     pub max_rows: Option<usize>,
     /// Seconds one query may run. Missing or 0 means the default (30).
     pub statement_timeout_secs: Option<u64>,
+    /// Most bytes of text one cell keeps. Missing or 0 means the default (65536).
+    pub max_cell_bytes: Option<usize>,
+    /// Most bytes of text one result keeps. Missing or 0 means the default (16 MiB).
+    pub max_result_bytes: Option<usize>,
 }
 
 /// Longest statement timeout: 24 days, which stays below Postgres's
@@ -93,6 +97,20 @@ impl AppConfig {
         }
     }
 
+    pub fn resolved_max_cell_bytes(&self) -> usize {
+        match self.max_cell_bytes {
+            Some(n) if n > 0 => n,
+            _ => crate::db::DEFAULT_MAX_CELL_BYTES,
+        }
+    }
+
+    pub fn resolved_max_result_bytes(&self) -> usize {
+        match self.max_result_bytes {
+            Some(n) if n > 0 => n,
+            _ => crate::db::DEFAULT_MAX_RESULT_BYTES,
+        }
+    }
+
     pub fn resolved_statement_timeout(&self) -> std::time::Duration {
         match self.statement_timeout_secs {
             Some(n) if n > 0 => std::time::Duration::from_secs(n.min(MAX_STATEMENT_TIMEOUT_SECS)),
@@ -133,6 +151,22 @@ mod tests {
         let c: AppConfig = toml::from_str("max_rows = 50\nstatement_timeout_secs = 5").unwrap();
         assert_eq!(c.resolved_max_rows(), 50);
         assert_eq!(c.resolved_statement_timeout().as_secs(), 5);
+    }
+
+    #[test]
+    fn byte_caps_default_when_missing_or_zero_and_reject_negatives() {
+        let c = AppConfig::default();
+        assert_eq!(c.resolved_max_cell_bytes(), 64 * 1024);
+        assert_eq!(c.resolved_max_result_bytes(), 16 * 1024 * 1024);
+        let c: AppConfig = toml::from_str("max_cell_bytes = 0\nmax_result_bytes = 0").unwrap();
+        assert_eq!(c.resolved_max_cell_bytes(), 64 * 1024);
+        assert_eq!(c.resolved_max_result_bytes(), 16 * 1024 * 1024);
+        let c: AppConfig = toml::from_str("max_cell_bytes = 100\nmax_result_bytes = 5000").unwrap();
+        assert_eq!(c.resolved_max_cell_bytes(), 100);
+        assert_eq!(c.resolved_max_result_bytes(), 5000);
+        // Negative values do not parse into an unsigned key.
+        assert!(toml::from_str::<AppConfig>("max_cell_bytes = -1").is_err());
+        assert!(toml::from_str::<AppConfig>("max_result_bytes = -1").is_err());
     }
 
     #[test]
