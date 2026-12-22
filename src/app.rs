@@ -16,6 +16,7 @@ use crate::db::explain::{explain_sql, parse_explain_output, validate_plan_input}
 use crate::db::{Database, HistoryEntry, QueryHistory, SchemaInfo};
 use crate::gate::Gate;
 use crate::policy::{self, DbKind};
+use crate::query_input::QueryInput;
 use crate::ui;
 use sqlparser::ast::Statement;
 
@@ -39,7 +40,7 @@ pub struct App {
     pub schema: SchemaInfo,
     pub ai_agent: Option<AiAgent>,
     pub active_panel: Panel,
-    pub query_input: String,
+    pub query_input: QueryInput,
     pub generated_sql: String,
     pub result_columns: Vec<String>,
     pub result_rows: Vec<Vec<String>>,
@@ -54,7 +55,6 @@ pub struct App {
     pub schema_scroll: usize,
     pub status: String,
     pub should_quit: bool,
-    pub cursor_pos: usize,
     pub query_history: QueryHistory,
     pub saved_input: String,
     pub bookmarks: BookmarkManager,
@@ -156,7 +156,7 @@ impl App {
             schema,
             ai_agent,
             active_panel: Panel::AiChat,
-            query_input: String::new(),
+            query_input: QueryInput::default(),
             generated_sql: String::new(),
             result_columns: Vec::new(),
             result_rows: Vec::new(),
@@ -167,9 +167,12 @@ impl App {
             selected_table: 0,
             result_scroll: 0,
             schema_scroll: 0,
-            status: format!("Connected to {} | {} tables", conn_url, table_count),
+            status: format!(
+                "Connected to {} | {} tables",
+                redact_url(&conn_url),
+                table_count
+            ),
             should_quit: false,
-            cursor_pos: 0,
             query_history,
             saved_input: String::new(),
             bookmarks,
@@ -290,49 +293,32 @@ impl App {
                 }
                 (KeyCode::Up, _) => {
                     if !self.query_history.is_navigating() {
-                        self.saved_input = self.query_input.clone();
+                        self.saved_input = self.query_input.text().to_string();
                     }
                     if let Some(h) = self.query_history.navigate_back(&self.saved_input) {
-                        self.query_input = h.to_string();
-                        self.cursor_pos = self.query_input.len();
+                        self.query_input.set_text(h);
                     }
                 }
                 (KeyCode::Down, _) => match self.query_history.navigate_forward() {
-                    Some(h) => {
-                        self.query_input = h.to_string();
-                        self.cursor_pos = self.query_input.len();
-                    }
-                    None => {
-                        self.query_input = self.saved_input.clone();
-                        self.cursor_pos = self.query_input.len();
-                    }
+                    Some(h) => self.query_input.set_text(h),
+                    None => self.query_input.set_text(self.saved_input.clone()),
                 },
                 (KeyCode::Char(c), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
                     if self.query_history.is_navigating() {
                         self.query_history.reset_navigation();
                         self.saved_input.clear();
                     }
-                    self.query_input.insert(self.cursor_pos, c);
-                    self.cursor_pos += 1;
+                    self.query_input.insert_char(c);
                 }
                 (KeyCode::Backspace, _) => {
                     if self.query_history.is_navigating() {
                         self.query_history.reset_navigation();
                         self.saved_input.clear();
                     }
-                    if self.cursor_pos > 0 {
-                        self.cursor_pos -= 1;
-                        self.query_input.remove(self.cursor_pos);
-                    }
+                    self.query_input.backspace();
                 }
-                (KeyCode::Left, _) => {
-                    self.cursor_pos = self.cursor_pos.saturating_sub(1);
-                }
-                (KeyCode::Right, _) => {
-                    if self.cursor_pos < self.query_input.len() {
-                        self.cursor_pos += 1;
-                    }
-                }
+                (KeyCode::Left, _) => self.query_input.left(),
+                (KeyCode::Right, _) => self.query_input.right(),
                 (KeyCode::Char('l'), KeyModifiers::CONTROL) => {
                     self.chat_messages.clear();
                     self.query_history.reset_navigation();
@@ -372,13 +358,12 @@ impl App {
     }
 
     async fn submit_query(&mut self) -> Result<()> {
-        let input = self.query_input.trim().to_string();
+        let input = self.query_input.text().trim().to_string();
         if input.is_empty() {
             return Ok(());
         }
 
         self.query_input.clear();
-        self.cursor_pos = 0;
 
         // Handle :explain command
         if let Some(target) = command_arg(&input, ":explain") {
@@ -699,8 +684,7 @@ impl App {
         };
         match found {
             Some(query) => {
-                self.cursor_pos = query.len();
-                self.query_input = query;
+                self.query_input.set_text(query);
                 self.status = "Bookmark loaded. Press Enter to run it.".to_string();
             }
             None => self.error(format!("No bookmark '{}'.", key)),
@@ -899,6 +883,24 @@ fn command_arg<'a>(input: &'a str, name: &str) -> Option<&'a str> {
     }
 }
 
+/// `url` with the password replaced by `***`. The userinfo ends at the last
+/// `@` before the path, so a password with a raw `@` or `:` is still hidden.
+fn redact_url(url: &str) -> String {
+    let Some(scheme_end) = url.find("://") else {
+        return url.to_string();
+    };
+    let rest = &url[scheme_end + 3..];
+    let authority = rest.find(['/', '?', '#']).map_or(rest, |i| &rest[..i]);
+    let Some(at) = authority.rfind('@') else {
+        return url.to_string();
+    };
+    let Some(colon) = authority[..at].find(':') else {
+        return url.to_string();
+    };
+    let start = scheme_end + 3;
+    format!("{}:***{}", &url[..start + colon], &url[start + at..])
+}
+
 /// The status line after a CSV export. It says so when the export holds
 /// shortened cells or a result cut at the size cap, so nobody takes it for
 /// the full data.
@@ -973,6 +975,36 @@ mod tests {
     }
 
     #[test]
+    fn redact_url_hides_the_password() {
+        assert_eq!(
+            redact_url("postgres://user:secret@host:5432/db?sslmode=require"),
+            "postgres://user:***@host:5432/db?sslmode=require"
+        );
+        assert_eq!(
+            redact_url("mysql://root:pw@localhost/app"),
+            "mysql://root:***@localhost/app"
+        );
+        assert_eq!(
+            redact_url("postgres://user:p%40ss@host/db"),
+            "postgres://user:***@host/db"
+        );
+        assert_eq!(
+            redact_url("postgres://user:p@ss:w@host/db"),
+            "postgres://user:***@host/db"
+        );
+        for unchanged in [
+            "postgres://host:5432/db",
+            "postgres://user@host/db",
+            "postgres://host/db?email=a@b",
+            "sqlite:./x.db",
+            "sqlite::memory:",
+            "not a url",
+        ] {
+            assert_eq!(redact_url(unchanged), unchanged);
+        }
+    }
+
+    #[test]
     fn command_arg_matches_whole_command_only() {
         assert_eq!(command_arg(":plan", ":plan"), Some(""));
         assert_eq!(command_arg(":plan SELECT 1", ":plan"), Some("SELECT 1"));
@@ -1004,7 +1036,8 @@ mod tests {
     #[tokio::test]
     async fn plan_command_prints_a_plan() {
         let mut app = test_app().await;
-        app.query_input = ":plan SELECT * FROM t WHERE id = 1".to_string();
+        app.query_input
+            .set_text(":plan SELECT * FROM t WHERE id = 1");
         app.submit_query().await.unwrap();
         let last = app.chat_messages.last().unwrap();
         assert_eq!(last.role, "info");
@@ -1025,7 +1058,7 @@ mod tests {
     async fn plan_rejects_extra_statements() {
         let mut app = test_app().await;
         app.set_safe_mode(false); // prove the statement check, not safe mode, stops it
-        app.query_input = ":plan SELECT 1; DROP TABLE t".to_string();
+        app.query_input.set_text(":plan SELECT 1; DROP TABLE t");
         app.submit_query().await.unwrap();
         assert_eq!(app.chat_messages.last().unwrap().role, "error");
         assert!(table_exists(&app).await);
@@ -1036,7 +1069,7 @@ mod tests {
         let mut app = test_app().await;
         app.set_safe_mode(false);
         app.generated_sql = "SELECT 1; DROP TABLE t".to_string();
-        app.query_input = ":plan".to_string();
+        app.query_input.set_text(":plan");
         app.submit_query().await.unwrap();
         assert_eq!(app.chat_messages.last().unwrap().role, "error");
         assert!(table_exists(&app).await);
@@ -1055,14 +1088,14 @@ mod tests {
             ":plan PRAGMA foreign_keys = OFF",
             ":plan WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d",
         ] {
-            app.query_input = q.to_string();
+            app.query_input.set_text(q);
             app.submit_query().await.unwrap();
             assert_eq!(app.chat_messages.last().unwrap().role, "error", "{}", q);
             assert!(table_exists(&app).await, "{}", q);
         }
         // The saved-query path goes through the same check.
         app.generated_sql = "SELECT 1 -- it's\n; DROP TABLE t".to_string();
-        app.query_input = ":plan".to_string();
+        app.query_input.set_text(":plan");
         app.submit_query().await.unwrap();
         assert_eq!(app.chat_messages.last().unwrap().role, "error");
         assert!(table_exists(&app).await);
@@ -1094,7 +1127,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(log.parent().unwrap());
         app.db.set_audit(Some(AuditLog::new(log.clone())));
         for q in ["SELECT 1", "DELETE FROM t", ":plan SELECT * FROM t"] {
-            app.query_input = q.to_string();
+            app.query_input.set_text(q);
             app.submit_query().await.unwrap();
         }
         let text = std::fs::read_to_string(&log).unwrap();
@@ -1127,7 +1160,7 @@ mod tests {
         app.set_safe_mode(false);
         app.db
             .set_audit(Some(AuditLog::new(blocker.join("audit.jsonl"))));
-        app.query_input = "DROP TABLE t".to_string();
+        app.query_input.set_text("DROP TABLE t");
         app.submit_query().await.unwrap();
         let last = app.chat_messages.last().unwrap();
         assert_eq!(last.role, "error");
@@ -1146,7 +1179,7 @@ mod tests {
         std::fs::write(&blocker, "x").unwrap();
         let bad = blocker.join("audit.jsonl");
         app.db.set_audit(Some(AuditLog::new(bad.clone())));
-        app.query_input = "DELETE FROM t".to_string();
+        app.query_input.set_text("DELETE FROM t");
         app.submit_query().await.unwrap();
         let last = app.chat_messages.last().unwrap();
         assert_eq!(last.role, "error");
@@ -1168,7 +1201,7 @@ mod tests {
         let mut app = test_app().await;
         app.db.lock("config.toml is broken".to_string());
         for q in ["SELECT 1", "DELETE FROM t"] {
-            app.query_input = q.to_string();
+            app.query_input.set_text(q);
             app.submit_query().await.unwrap();
             let last = app.chat_messages.last().unwrap();
             assert_eq!(last.role, "error");
@@ -1179,7 +1212,7 @@ mod tests {
             );
         }
         app.set_safe_mode(false);
-        app.query_input = "DROP TABLE t".to_string();
+        app.query_input.set_text("DROP TABLE t");
         app.submit_query().await.unwrap();
         app.db.unlock();
         assert!(table_exists(&app).await);
@@ -1189,7 +1222,7 @@ mod tests {
     async fn plan_rejects_injected_analyze() {
         let mut app = test_app().await;
         for q in [":plan ANALYZE SELECT 1", ":plan EXPLAIN ANALYZE SELECT 1"] {
-            app.query_input = q.to_string();
+            app.query_input.set_text(q);
             app.submit_query().await.unwrap();
             let last = app.chat_messages.last().unwrap();
             assert_eq!(last.role, "error", "{}", q);
@@ -1199,7 +1232,7 @@ mod tests {
     #[tokio::test]
     async fn plan_refuses_destructive_statements() {
         let mut app = test_app().await;
-        app.query_input = ":plan DROP TABLE t".to_string();
+        app.query_input.set_text(":plan DROP TABLE t");
         app.submit_query().await.unwrap();
         let last = app.chat_messages.last().unwrap();
         assert_eq!(last.role, "error");
@@ -1211,7 +1244,7 @@ mod tests {
     #[tokio::test]
     async fn plan_without_query_reports_an_error() {
         let mut app = test_app().await;
-        app.query_input = ":plan".to_string();
+        app.query_input.set_text(":plan");
         app.submit_query().await.unwrap();
         assert_eq!(app.chat_messages.last().unwrap().role, "error");
     }
@@ -1220,11 +1253,11 @@ mod tests {
     async fn bookmark_save_list_and_load() {
         let mut app = test_app().await;
         app.generated_sql = "SELECT * FROM t".to_string();
-        app.query_input = ":bookmark all rows".to_string();
+        app.query_input.set_text(":bookmark all rows");
         app.submit_query().await.unwrap();
         assert_eq!(app.bookmarks.count(), 1);
 
-        app.query_input = ":bookmarks".to_string();
+        app.query_input.set_text(":bookmarks");
         app.submit_query().await.unwrap();
         assert!(app
             .chat_messages
@@ -1233,19 +1266,57 @@ mod tests {
             .content
             .contains("all rows"));
 
-        app.query_input = ":run 1".to_string();
+        app.query_input.set_text(":run 1");
         app.submit_query().await.unwrap();
-        assert_eq!(app.query_input, "SELECT * FROM t");
+        assert_eq!(app.query_input.text(), "SELECT * FROM t");
 
-        app.query_input = ":unbookmark all rows".to_string();
+        app.query_input.set_text(":unbookmark all rows");
         app.submit_query().await.unwrap();
         assert_eq!(app.bookmarks.count(), 0);
     }
 
     #[tokio::test]
+    async fn history_then_backspace_on_non_ascii_text() {
+        let mut app = test_app().await;
+        let path = std::env::temp_dir().join(format!("qw-52-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        app.query_history = QueryHistory::load_from(path.clone());
+        app.query_history
+            .push(HistoryEntry {
+                input: "SELECT 'é日'".to_string(),
+                sql: "SELECT 'é日'".to_string(),
+                success: true,
+                row_count: 1,
+                execution_time_ms: 0,
+                timestamp: Local::now(),
+                db_type: "sqlite".to_string(),
+            })
+            .unwrap();
+        let key = |code| (code, KeyModifiers::NONE);
+        let keys = [
+            key(KeyCode::Char('é')),
+            key(KeyCode::Up),
+            key(KeyCode::Backspace),
+            key(KeyCode::Backspace),
+            key(KeyCode::Char('x')),
+        ];
+        for (code, modifiers) in keys {
+            app.handle_key(code, modifiers).await.unwrap();
+        }
+        assert_eq!(app.query_input.text(), "SELECT 'éx");
+
+        app.query_input.set_text("é");
+        for code in [KeyCode::Up, KeyCode::Down, KeyCode::Backspace] {
+            app.handle_key(code, KeyModifiers::NONE).await.unwrap();
+        }
+        assert_eq!(app.query_input.text(), "");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
     async fn bare_explain_handles_empty_and_last_generated_query() {
         let mut app = test_app().await;
-        app.query_input = ":explain".to_string();
+        app.query_input.set_text(":explain");
         app.submit_query().await.unwrap();
         let last = app.chat_messages.last().unwrap();
         assert_eq!(last.role, "error");
@@ -1256,7 +1327,7 @@ mod tests {
         );
 
         app.generated_sql = "SELECT 1".to_string();
-        app.query_input = ":explain".to_string();
+        app.query_input.set_text(":explain");
         app.submit_query().await.unwrap();
         assert!(app
             .chat_messages
@@ -1267,7 +1338,7 @@ mod tests {
     #[tokio::test]
     async fn explain_with_sql_and_non_matching_prefix() {
         let mut app = test_app().await;
-        app.query_input = ":explain SELECT 1".to_string();
+        app.query_input.set_text(":explain SELECT 1");
         app.submit_query().await.unwrap();
         assert!(app
             .chat_messages
@@ -1275,7 +1346,7 @@ mod tests {
             .any(|m| m.role == "user" && m.content == ":explain SELECT 1"));
 
         let mut app2 = test_app().await;
-        app2.query_input = ":explainx".to_string();
+        app2.query_input.set_text(":explainx");
         app2.submit_query().await.unwrap();
         assert!(!app2
             .chat_messages
