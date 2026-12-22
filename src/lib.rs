@@ -8,4 +8,5 @@ pub mod config;
 pub mod db;
 pub mod gate;
 pub mod policy;
+pub mod query_input;
 pub mod ui;
