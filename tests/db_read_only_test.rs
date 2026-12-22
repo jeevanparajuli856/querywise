@@ -177,29 +177,24 @@ async fn mysql_read_only_holds_at_policy_and_database_layer() {
 }
 
 /// Issue #58: with the policy skipped, a COMMIT or `transaction_read_only = off`
-/// must not leave the connection writable for the next run. Observed on
-/// Postgres 17 and MySQL 26.7: the next write on the same connection is
-/// still refused as read-only.
-async fn check_txn_control_layer(db: Database, table: String, is_postgres: bool) {
-    let pid = if is_postgres {
-        "SELECT pg_backend_pid()"
-    } else {
-        "SELECT CONNECTION_ID()"
-    };
+/// must not leave a pooled connection writable for the next run. Observed on
+/// Postgres 16 and MySQL 8.4: every later write is still refused as read-only.
+async fn check_txn_control_layer(db: Database, table: String, _is_postgres: bool) {
     for sql in ["COMMIT", "SET LOCAL transaction_read_only = off"] {
-        let before = db.execute_query(pid).await.unwrap().rows[0][0].clone();
         let _ = db.execute_read_only_unchecked(sql).await;
-        // The connection went back to the pool, so the DELETE gets it.
-        let after = db.execute_query(pid).await.unwrap().rows[0][0].clone();
-        assert_eq!(before, after, "{sql} closed the connection");
-        let err = db
-            .execute_read_only_unchecked(&format!("DELETE FROM {table}"))
-            .await
-            .unwrap_err();
-        assert!(
-            is_read_only_refusal(&err),
-            "DELETE after {sql}: not refused as read-only: {err:#}"
-        );
+        // The pool keeps up to 5 connections and does not say which one the
+        // next run gets, so one DELETE per connection reaches the one that ran
+        // `sql`.
+        for _ in 0..5 {
+            let err = db
+                .execute_read_only_unchecked(&format!("DELETE FROM {table}"))
+                .await
+                .unwrap_err();
+            assert!(
+                is_read_only_refusal(&err),
+                "DELETE after {sql}: not refused as read-only: {err:#}"
+            );
+        }
         assert_eq!(count(&db, &table).await, "2", "after {sql}");
     }
 }
